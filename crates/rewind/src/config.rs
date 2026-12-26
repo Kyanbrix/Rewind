@@ -16,6 +16,12 @@ pub struct Config {
     pub snapshot: Option<String>,
     /// A copy for `status`, because standard users cannot see the password file.
     pub password_set: bool,
+    /// When the original Windows was last wanted, in seconds since 1970. Setup counts.
+    #[serde(default)]
+    pub original_asked: u64,
+    /// Free bytes inside Windows before the thawed changes.
+    #[serde(default)]
+    pub free_before_thaw: Option<u64>,
 }
 
 #[cfg(test)]
@@ -33,6 +39,8 @@ mod tests {
             keep_outside: vec!["Games".into()],
             snapshot: None,
             password_set: true,
+            original_asked: 1,
+            free_before_thaw: Some(5),
         };
         let text = serde_json::to_string(&config).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);

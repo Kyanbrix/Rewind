@@ -475,3 +475,66 @@ fn an_old_copy_can_be_deleted_only_when_nothing_needs_it() {
     }
     assert_eq!(places.len(), 4, "with Sign out of Rewind");
 }
+
+#[test]
+fn a_forgotten_password_can_be_replaced_in_every_original_windows() {
+    for name in ["signin-original", "unprotected-signin"] {
+        let mut window = Window::open(name);
+        assert!(window.shows("Set a new password"), "{name}");
+        window.app.open(Page::Password(PasswordPage::Reset));
+        window.app.check();
+        window.until(|app| app.checking_since.is_none());
+        assert_eq!(window.app.page, Page::Password(PasswordPage::Reset));
+    }
+}
+
+#[test]
+fn everybody_sees_that_the_pc_is_not_protected_and_can_restart_it() {
+    let mut window = Window::open("unprotected");
+    assert!(window.app.access.is_none());
+    assert!(window.shows("Rewind did not start") && window.shows("Restart PC"));
+    let page_after_check = |window: &mut Window, action| {
+        window.app.open(Page::Confirm(action));
+        window.app.check();
+        window.until(|app| app.checking_since.is_none());
+        window.app.page
+    };
+    let restart = page_after_check(&mut window, Action::Restart);
+    assert_eq!(restart, Page::Confirm(Action::Restart));
+    // Everything else still needs the owner password.
+    for action in [Action::Repair, Action::RollBack, Action::Remove] {
+        assert_eq!(page_after_check(&mut window, action), Page::Home);
+        window.app.run(action);
+        assert!(window.app.running.is_none(), "{action:?}");
+    }
+
+    let mut window = Window::open("signin-original");
+    let restart = page_after_check(&mut window, Action::Restart);
+    assert_eq!(restart, Page::Home);
+}
+
+#[test]
+fn a_warning_is_shown_beside_the_state_and_beside_a_problem() {
+    for (name, state) in [
+        ("frozen-warning", State::Frozen),
+        ("problem-warning", State::Problem),
+    ] {
+        let window = Window::open(name);
+        assert_eq!(window.app.state(), state);
+        assert!(
+            window.shows("Do this soon") && window.shows("getting full"),
+            "{name}"
+        );
+        assert!(!window.shows("You do not need to do anything"));
+    }
+    assert!(!Window::open("frozen").shows("Do this soon"));
+}
+
+#[test]
+fn a_size_that_fits_is_filled_in_after_a_refused_setup() {
+    let mut window = Window::open("setup-too-big");
+    window.until(|app| app.running.is_none() && app.checking_since.is_none());
+    window.frame(vec![]);
+    assert!(window.shows("A size of 57 GB fits."));
+    assert_eq!(window.app.setup.choices().size_gb, Some(57));
+}

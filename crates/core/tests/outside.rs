@@ -6,7 +6,7 @@ use rewind_core::engine;
 use rewind_core::platform::Platform;
 use rewind_core::status::{DriveMode, Outcome, Protection, Status};
 use rewind_core::types::{BootTarget, Booted, PlaceId, Stage};
-use sim::{Command, Content, Rest, Sim, cut_everywhere, timeline};
+use sim::{Command, Content, Rest, STRAY, Sim, cut_everywhere, timeline};
 
 const GAMES: &str = r"C:\Games";
 
@@ -174,7 +174,9 @@ fn a_move_that_nobody_finished() {
         assert_eq!((folder.mode, folder.next_mode), (DriveMode::Frozen, next));
         assert!(!folder.prepared);
         assert!(folder.note.as_ref().unwrap().contains("not Always THAWED"));
-        assert!(refused(&sim, engine::freeze).contains(GAMES));
+        let reason = refused(&sim, engine::freeze);
+        // The window looks for these words.
+        assert!(reason.contains(GAMES) && reason.contains("restart the PC"));
 
         let before = rest(true, &[], true, &[10]);
         let after = rest(false, &[], false, &[10]);
@@ -359,6 +361,99 @@ fn files_in_use_at_the_switch() {
     assert!(status(&sim).folders.is_empty());
 }
 
+/// The folder and the link cannot be swapped in one step. A program that starts before the service
+/// can make a new folder in the gap.
+#[test]
+fn a_new_folder_in_the_gap() {
+    for early_program in [false, true] {
+        let mut sim = thawed();
+        sim.early_program = early_program;
+        let same = rest(true, &[], true, &[10]);
+        for command in [ADD, REMOVE] {
+            assert!(sim.command(command, false));
+            cut_everywhere(sim.clone(), None, same.clone(), same.clone());
+            let mut in_the_gap = 0;
+            for cut in 0.. {
+                let mut sim = sim.clone();
+                sim.fuse = Some(cut);
+                let finished = sim.start().is_some();
+                sim.fuse = None;
+                assert_eq!(sim.start(), Some(same.clone()));
+                assert!(sim.strays.iter().all(|s| *s == set(&[STRAY])));
+                in_the_gap += sim.strays.len();
+                if finished {
+                    break;
+                }
+            }
+            assert_eq!(in_the_gap, usize::from(early_program));
+            sim.start().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_put_back() {
+    let mut sim = thawed();
+    for command in [ADD, REMOVE] {
+        assert!(sim.command(command, false));
+        sim.c_undo_fails = true;
+        sim.expected_problems = vec![GAMES.into()];
+        for _ in 0..3 {
+            assert_eq!(sim.start().unwrap().places, Default::default());
+            let seen = status(&sim);
+            assert_eq!(seen.protection, Protection::Problem);
+            assert!(seen.problem.unwrap().contains(GAMES));
+            // Nothing may go on from here except the next start.
+            refused(&sim, engine::freeze);
+            assert!(engine::next_work(&sim).unwrap().is_none());
+            let mut still = sim.clone();
+            REMOVE(&mut still, false).unwrap();
+            assert_eq!(still.state, sim.state);
+            assert_eq!(copies(&still), [(0, set(&[10]))]);
+        }
+        let mut dropped = sim.clone();
+        dropped.expected_problems.clear();
+        let after = rest(false, &[], false, &[10]);
+        assert_eq!(run(&mut dropped, engine::discard), after);
+
+        sim.c_undo_fails = false;
+        sim.expected_problems.clear();
+        assert_eq!(sim.start(), Some(rest(true, &[], true, &[10])));
+    }
+}
+
+/// A move can only be finished by the Windows that is thawed now and at the next start.
+#[test]
+fn moves_need_the_thawed_windows() {
+    let mut freezing = thawed();
+    assert!(freezing.command(engine::freeze, false));
+    refused(&freezing, ADD);
+    let mut sim = added();
+    let mut elsewhere = sim.clone();
+    elsewhere.start_from_menu(BootTarget::Original);
+    refused(&elsewhere, REMOVE);
+    refused(&elsewhere, ADD);
+    assert!(sim.command(engine::freeze, false));
+    refused(&sim, REMOVE);
+}
+
+#[test]
+fn problems_with_a_linked_folder() {
+    let mut sim = in_use();
+    refused(&sim, |p, _| engine::clean_folder(p, 0));
+    // The folder stays when Windows cannot prepare the next session.
+    let mut failing = sim.clone();
+    failing.refresh_fails = true;
+    failing.start_from_menu(BootTarget::Session(sim.state.fresh));
+    assert!(engine::on_boot(&mut failing).is_err());
+    assert_eq!(status(&failing).folders.len(), 1);
+
+    sim.copies.clear();
+    let seen = status(&sim);
+    assert_eq!(seen.protection, Protection::Problem);
+    assert!(seen.problem.unwrap().contains(GAMES));
+}
+
 #[test]
 fn failed_copies() {
     let mut sim = thawed();
@@ -394,6 +489,10 @@ fn failed_copies() {
         outcome.message
     );
     assert!(refused(&sim, engine::freeze).contains("full"));
+    assert!(
+        status(&sim).folders[0].cannot_change.is_none(),
+        "it can be tried again"
+    );
     let keep: Command = |p, r| {
         let id = listed(p)?;
         engine::set_folder(p, id, DriveMode::AlwaysThawed, r)
@@ -569,6 +668,7 @@ fn random_histories_with_a_folder_on_c() {
             0 => Sim::with(&[GAMES]),
             _ => Sim::with_setup_folder(GAMES),
         };
+        sim.plug_pulled = random(2) == 0;
         let mut before = timeline(&mut sim, None).unwrap();
         for step in 100..150 {
             if before.places[GAMES].0 && random(2) == 0 {

@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY, RegFlushKey};
 use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, REG_OPTION_VOLATILE};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_QUERY_VALUE, REG_OPTION_VOLATILE};
 
 const KEY: &str = r"SOFTWARE\Rewind";
 /// Disappears when Windows stops, so an old value is never copied into a new session.
@@ -38,6 +38,19 @@ pub fn session_used() -> Result<bool> {
 pub fn mark_session_used() -> Result<()> {
     let (key, _) = machine().create_subkey(KEY)?;
     key.set_value("SessionUsed", &1u32)?;
+    flush(&key)
+}
+
+/// The boot settings are a part of the registry too, in a file next to the boot manager.
+pub fn flush_boot_settings() -> Result<()> {
+    let key = machine()
+        .open_subkey_with_flags("BCD00000000", KEY_QUERY_VALUE)
+        .context("Could not open the boot settings")?;
+    flush(&key)
+}
+
+/// Returns only after the changes are written.
+fn flush(key: &RegKey) -> Result<()> {
     let result = unsafe { RegFlushKey(HKEY(key.raw_handle() as _)) };
     ensure!(
         result == ERROR_SUCCESS,
@@ -71,6 +84,30 @@ pub fn page_files() -> Vec<String> {
         .filter(|f| f.as_bytes().get(1) == Some(&b':'))
         .map(String::from)
         .collect()
+}
+
+/// When this Windows was last shut down, in seconds since 1970.
+pub fn last_stop() -> Option<u64> {
+    let key = machine().open_subkey(format!(r"{CONTROL}\Windows")).ok()?;
+    let value = key.get_raw_value("ShutdownTime").ok()?;
+    // Units of 100 ns since 1601.
+    let time = u64::from_le_bytes(value.bytes.get(..8)?.try_into().ok()?);
+    (time / 10_000_000).checked_sub(11_644_473_600)
+}
+
+/// Starts the tray in this Windows for every account, or no more.
+pub fn start_tray(program: Option<&str>) -> Result<()> {
+    let (run, _) = machine().create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run")?;
+    let result = match program {
+        Some(program) => run.set_value("Rewind", &format!("\"{program}\" --tray")),
+        None => run.delete_value("Rewind"),
+    };
+    match result {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).context("Could not change which programs start with Windows")
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn build() -> u32 {

@@ -15,8 +15,8 @@ mod uninstall;
 mod vhd;
 pub mod work;
 
-use crate::bcd::Bcd;
-use crate::cli::{Command, DriveAction, PasswordAction};
+use crate::bcd::{self, Bcd};
+use crate::cli::{self, Command, DriveAction, PasswordAction};
 use crate::config::Config;
 use crate::names::{self, CONFIG, FOLDER};
 use crate::password::{self, Caller, Passwords};
@@ -30,6 +30,8 @@ use rewind_core::status::Outcome;
 use rewind_core::types::Booted;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, process};
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE,
@@ -43,6 +45,7 @@ pub fn run(command: &Command, restart: bool, password_stdin: bool) -> Result<Out
     let source = Source {
         stdin: password_stdin,
     };
+    cli::check_ready(command)?;
     if !is_admin() {
         return forward(command, restart, source);
     }
@@ -117,19 +120,23 @@ fn change(
     passwords: &Passwords,
     caller: Caller,
 ) -> Result<Outcome> {
+    cli::check_ready(command)?;
     let root = win.paths.root().to_path_buf();
     if password::is_needed(command, caller) {
         owner::unlock(&root, passwords, caller)?;
     }
     match command {
         Command::Thaw => {
-            win.check_thaw_space()?;
+            win.prepare_thaw()?;
             engine::thaw(win, restart)
         }
         Command::Freeze => engine::freeze(win, restart),
         Command::Discard => engine::discard(win, restart),
         Command::Rollback => engine::rollback(win, restart),
-        Command::Repair => engine::repair(win, restart),
+        Command::Repair => {
+            win.check_layers()?;
+            engine::repair(win, restart)
+        }
         Command::Original => win.start_original_once(restart),
         Command::Password(PasswordAction::Check) => Ok(done("The password is right.")),
         Command::Password(PasswordAction::Change) => {
@@ -149,6 +156,11 @@ fn change(
             bail!("This command cannot run here.")
         }
     }
+}
+
+/// Seconds since 1970.
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 /// Success without a restart.
@@ -229,7 +241,30 @@ fn powershell(script: &str) -> Result<String> {
 }
 
 fn bcd() -> Bcd<impl Fn(&[&str]) -> Result<String>> {
-    Bcd::new(|args: &[&str]| native("bcdedit.exe", args))
+    Bcd::new(|args: &[&str]| {
+        let answer = native("bcdedit.exe", args)?;
+        if bcd::is_change(args) {
+            flush_boot_settings()?;
+        }
+        Ok(answer)
+    })
+}
+
+/// bcdedit returns before its change is on the disk. A power cut then starts the old entry again.
+/// Seen on Windows 10 19045.
+fn flush_boot_settings() -> Result<()> {
+    static VOLUME: OnceLock<String> = OnceLock::new();
+    let volume = match VOLUME.get() {
+        Some(volume) => volume,
+        None => {
+            let text = native("bcdedit.exe", &["/enum", "{bootmgr}", "/v"])?;
+            let volume = bcd::boot_volume(&text)
+                .with_context(|| format!("Could not find where the boot settings are: {text}"))?;
+            VOLUME.get_or_init(|| volume.into())
+        }
+    };
+    registry::flush_boot_settings()?;
+    files::flush_device(volume)
 }
 
 /// Where Rewind is and what Windows runs from. Needs administrator rights.

@@ -22,11 +22,20 @@ pub const STATES: &[&str] = &[
     "setup-password",
     "frozen",
     "frozen-first",
+    "frozen-warning",
+    "problem-full",
+    "setup-too-big",
+    "problem-warning",
     "thawed",
     "thawed-note",
     "finishing",
     "original",
     "original-thawed",
+    "unprotected",
+    "unprotected-signin",
+    "unprotected-home",
+    "unprotected-unknown",
+    "unprotected-restart",
     "problem",
     "problem-thawed",
     "getting-ready",
@@ -107,6 +116,7 @@ enum Behaviour {
     FolderFails,
     DriveFails,
     RestartFirst,
+    SetupFails,
     /// The question of Windows for an administrator.
     Refused,
 }
@@ -130,15 +140,20 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
     let (protection, behaviour, start) = match name {
         "not-installed" => (NotInstalled, Normal, Start::Home),
         "setup-password" => (NotInstalled, Normal, Start::Password(PasswordPage::Create)),
-        "frozen" | "frozen-first" | "signin-frozen" | "signin-caps" | "no-password" => {
-            (Frozen, Normal, Start::Home)
-        }
+        "frozen" | "frozen-first" | "frozen-warning" | "signin-frozen" | "signin-caps"
+        | "no-password" => (Frozen, Normal, Start::Home),
         "thawed" | "thawed-note" | "signin-thawed" => (Thawed, Normal, Start::Home),
         "finishing" => (Finishing, Normal, Start::Home),
         "original" | "original-thawed" | "signin-original" | "no-password-original" => {
             (Original, Normal, Start::Home)
         }
-        "problem" | "problem-thawed" | "getting-ready" => (Problem, Normal, Start::Home),
+        "unprotected" | "unprotected-signin" | "unprotected-home" | "unprotected-unknown" => {
+            (Problem, Normal, Start::Home)
+        }
+        "unprotected-restart" => (Problem, Normal, Start::Confirm(Action::Restart)),
+        "problem" | "problem-warning" | "problem-full" | "problem-thawed" | "getting-ready" => {
+            (Problem, Normal, Start::Home)
+        }
         "checking" => (Frozen, StatusHangs, Start::Home),
         "missing" => (Frozen, StatusFails, Start::Home),
         "signin-wrong" => (Frozen, Normal, Start::SignIn("654321")),
@@ -150,6 +165,7 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
         "forgot-error" => (Frozen, ActionFails, Start::Run(Action::Rescue)),
         "change-password" => (Frozen, Normal, Start::Password(PasswordPage::Change)),
         "new-password" => (Original, Normal, Start::Password(PasswordPage::Reset)),
+        "setup-too-big" => (NotInstalled, SetupFails, Start::Run(Action::Setup)),
         "running" => (NotInstalled, ActionHangs, Start::Run(Action::Setup)),
         "running-thaw" => (Frozen, ActionHangs, Start::Run(Action::Thaw)),
         "error" => (Thawed, ActionFails, Start::Run(Action::Freeze)),
@@ -222,7 +238,32 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
     };
     let mut status = status(protection);
     let installed = protection != NotInstalled;
+    if name.starts_with("unprotected") {
+        status.booted = Booted::Original;
+        let reason = "Rewind did not start, so this PC runs the original Windows and is not \
+                      protected. Do not let customers use it. Restart the PC. If this comes back, \
+                      repair Rewind.";
+        status.problem = (name != "unprotected-unknown").then(|| reason.into());
+    }
     match name {
+        "frozen-warning" | "problem-warning" => {
+            status.warning = Some(
+                "The disk is getting full. 45 GB of free space is needed on the real disk, and \
+                 there are 38 GB. Delete or move files from it, such as games in a folder that is \
+                 never wiped."
+                    .into(),
+            );
+        }
+        "problem-full" => {
+            status.problem = Some(
+                "The disk is too full. After a restart Windows may not start. Make room before \
+                 you restart this PC. 45 GB of free space is needed on the real disk, and there \
+                 are 9 GB. Delete or move files from it, such as games in a folder that is never \
+                 wiped."
+                    .into(),
+            );
+        }
+        "setup-too-big" => status.free_gb = 117,
         "frozen-first" => (status.can_roll_back, status.layer_count) = (false, 1),
         "original-thawed" => next_is_thawed(&mut status),
         "problem-thawed" => {
@@ -336,6 +377,7 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
     let signed_out = name.starts_with("signin")
         || name.starts_with("no-password")
         || name.starts_with("forgot")
+        || (name.starts_with("unprotected") && name != "unprotected-home")
         || matches!(name, "signed-out" | "new-password");
     let seconds = if name == "getting-ready" { 20 } else { 3600 };
     Some((
@@ -346,7 +388,15 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
             caps_lock: name == "signin-caps",
             uptime: Duration::from_secs(seconds),
             note: name == "thawed-note",
-            is_administrator: !name.starts_with("administrator") && name != "signin-wait",
+            is_administrator: !matches!(
+                name,
+                "administrator"
+                    | "administrator-refused"
+                    | "signin-wait"
+                    | "unprotected"
+                    | "unprotected-unknown"
+                    | "unprotected-restart"
+            ),
             folder: GAMES,
         },
         start,
@@ -381,6 +431,7 @@ fn status(protection: Protection) -> Status {
              stopped."
                 .into()
         }),
+        warning: None,
         layer: installed.then_some(2),
         layer_count: match protection {
             Protection::NotInstalled => 0,
@@ -564,6 +615,12 @@ impl Backend for Demo {
         }
         if self.behaviour == Behaviour::ActionHangs {
             hang();
+        }
+        if self.behaviour == Behaviour::SetupFails {
+            return Err(failure(
+                "124 GB of free space is needed for a 64 GB disk. There are 117 GB. A smaller \
+                 disk fits: --size-gb 57.",
+            ));
         }
         if self.behaviour == Behaviour::RestartFirst {
             return Err(failure(

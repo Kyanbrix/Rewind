@@ -65,7 +65,13 @@ impl App {
             }
             if drives.is_empty() {
                 line(ui);
-                text_block(ui, regular("This PC has no other drives.", 16.0));
+                text_block(
+                    ui,
+                    regular(
+                        "No other drive can be frozen on this PC now. Drives that are not listed are never wiped.",
+                        16.0,
+                    ),
+                );
             }
 
             line(ui);
@@ -162,7 +168,9 @@ impl App {
             text_block(ui, strong(note, 16.0));
         }
         // The reason of a drive is in its facts.
-        if let (PlaceId::Folder(_), Some(reason)) = (place.id, &place.refusal) {
+        if let (PlaceId::Folder(_), Some(reason)) = (place.id, &place.refusal)
+            && offers.is_empty()
+        {
             text_block(ui, regular(&format!("Cannot be changed: {reason}"), 16.0));
         }
         if let Some(drive) = place.same_as {

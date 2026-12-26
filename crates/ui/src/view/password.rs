@@ -14,7 +14,7 @@ use egui::{
     text::{CCursor, CCursorRange},
     vec2,
 };
-use rewind_core::status::{Outcome, Protection, Status};
+use rewind_core::status::{Outcome, Status};
 use std::time::{Duration, Instant};
 
 /// If the button does not work. This still needs a test on a real PC, because setup hides the
@@ -201,7 +201,7 @@ impl App {
     }
 
     pub(super) fn sign_in_screen(&mut self, ui: &mut Ui, area: Rect, status: &Status) {
-        let original = status.protection == Protection::Original;
+        let original = model::is_original(status);
         if !status.password_set {
             return self.no_password_screen(ui, area, original);
         }
@@ -489,7 +489,7 @@ impl App {
     }
 
     /// The line under the last field. Its space is always there, so nothing moves.
-    fn message_line(&mut self, ui: &mut Ui, wait: Option<Duration>) {
+    pub(super) fn message_line(&mut self, ui: &mut Ui, wait: Option<Duration>) {
         let caps = self.caps(ui);
         let change = self.page != Page::Home;
         let message = self.typed.message.clone();

@@ -153,6 +153,10 @@ impl SetupForm {
         }
     }
 
+    pub fn choose_size(&mut self, size: u32) {
+        (self.own_size, self.size) = (true, size.to_string());
+    }
+
     fn size_problem(&self, free_gb: u64) -> Option<String> {
         self.own_size
             .then(|| size_problem(&self.size, free_gb))
@@ -205,7 +209,13 @@ impl App {
         text_block(ui, regular(text, 16.0));
 
         if status.drives.is_empty() {
-            text_block(ui, regular("This PC has no other drives.", 16.0));
+            text_block(
+                ui,
+                regular(
+                    "No other drive can be frozen on this PC now. Drives that are not listed are never wiped.",
+                    16.0,
+                ),
+            );
         } else {
             ui.add_space(6.0);
             text_block(ui, strong("Other drives", 17.0));

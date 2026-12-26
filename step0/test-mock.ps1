@@ -15,13 +15,15 @@ $script:default = $ORIG; $script:timeout = 30; $script:hibernate = $true; $scrip
 $script:next = 0; $script:failOn = $null; $script:open = @(); $script:fails = 0
 
 function Assert([bool]$Ok, [string]$What) { if ($Ok) { "ok    $What" } else { "FAIL  $What"; $script:fails++ } }
-function Invoke-Native { if ($args[1] -contains '/v') { 'osdevice                vhd=[D:]\RewindTest\sessions\a.vhdx,locate=custom:22000002' } else { 'osdevice                partition=C:' } }
-Assert ((Get-BootVhd) -eq '\RewindTest\sessions\a.vhdx') 'finds the running virtual disk in real bcdedit output'
+function Invoke-Native { if ($args[1] -contains '/v') { 'osdevice                vhd=[D:]\RewindTest\disks\a.vhdx,locate=custom:22000002' } else { 'osdevice                partition=C:' } }
+Assert ((Get-BootVhd) -eq '\RewindTest\disks\a.vhdx') 'finds the running virtual disk in real bcdedit output'
 function Get-BootVhd { $script:boot }
 function Find-Root { if (Test-Path "$top/RewindTest/step0.json") { Join-Path $top 'RewindTest' } else { throw 'No RewindTest folder found.' } }
 function ConvertTo-BcdPath([string]$Path) { 'vhd=' + $Path.Substring($top.Length).Replace('/', '\') }
 function Invoke-Check { $true }
 function Get-SecureBoot { 'On' }
+$script:synced = 0
+function Sync-BootPartition { $script:synced++ }
 $script:hostBuild = '26200'; $script:isoVersion = '10.0.26200.1'; $script:arch = 9
 function Get-ItemProperty { [pscustomobject]@{ EditionID = 'Professional'; CurrentBuildNumber = $script:hostBuild } }
 function Mount-DiskImage { param($ImagePath, $Access, [switch]$PassThru) $script:open += "$ImagePath"; [pscustomobject]@{ ImagePath = $ImagePath } }
@@ -46,6 +48,7 @@ function Remove-PartitionAccessPath { param($InputObject, $AccessPath) Remove-It
 function Invoke-DiskPart([string[]]$Lines) {
     if ($Lines[0] -notmatch '^create vdisk file="([^"]+)"(?: parent="([^"]+)")?') { throw "bad diskpart: $($Lines[0])" }
     $file = $Matches[1]; $parent = $Matches[2]
+    if ($parent -and (Split-Path $file) -ne (Split-Path $parent)) { throw 'the boot manager needs parent and child in one folder' }
     if ($parent -and $script:boot -and $parent.EndsWith('0.vhdx')) { throw 'parent is open' }
     Set-Content -LiteralPath $file -Value "child of $parent"
     if ($Lines -contains 'attach vdisk') { $script:open += $file }
@@ -105,28 +108,29 @@ try {
     Invoke-Install *> $null
     Assert ($script:default -eq $ORIG) 'install keeps the original Windows as default'
     Assert (-not $script:hibernate) 'install turns hibernation off'
-    Assert (@($script:bcd.Values | Where-Object device -eq 'vhd=\RewindTest\layers\0.vhdx').Count -eq 1) 'install adds the SETUP entry'
+    Assert (@($script:bcd.Values | Where-Object device -eq 'vhd=\RewindTest\disks\0.vhdx').Count -eq 1) 'install adds the SETUP entry'
 
     Invoke-Seal *> $null
     Assert ($script:open.Count -eq 0) 'seal leaves no disk attached'
-    Assert (@($script:bcd.Values | Where-Object device -like '*layers*').Count -eq 0) 'seal removes the SETUP entry'
-    Assert ((Get-Item "$top/RewindTest/layers/0.vhdx").IsReadOnly) 'seal makes layer 0 read-only'
+    Assert (@($script:bcd.Values | Where-Object device -like '*0.vhdx').Count -eq 0) 'seal removes the SETUP entry'
+    Assert ((Get-Item "$top/RewindTest/disks/0.vhdx").IsReadOnly) 'seal makes layer 0 read-only'
     Restart-Mock
-    Assert ($script:boot -eq '\RewindTest\sessions\a.vhdx') 'first boot is session A'
+    Assert ($script:boot -eq '\RewindTest\disks\a.vhdx') 'first boot is session A'
     Assert (Invoke-Verify 6> $null) 'verify passes in A'
 
-    Switch-Session '0.vhdx' 'reset' *> $null
+    Switch-Session 'template0.vhdx' 'reset' *> $null
     Assert (-not (Invoke-Verify 6> $null)) 'verify fails while the marker is still there'
     Restart-Mock
-    Assert ($script:boot -eq '\RewindTest\sessions\b.vhdx') 'reset alternates to B'
+    Assert ($script:boot -eq '\RewindTest\disks\b.vhdx') 'reset alternates to B'
     Assert (Invoke-Verify 6> $null) 'verify passes in B'
     $threw = $false; try { Invoke-Cleanup *> $null } catch { $threw = $true }
     Assert $threw 'cleanup refuses to run from a session'
+    Assert ($script:synced -gt 0) 'the boot default is written to the disk'
 
-    Switch-Session '1.vhdx' 'commit' *> $null
-    Assert (-not (Test-Path "$top/RewindTest/templates/probe.vhdx")) 'commit leaves no probe file'
+    Switch-Session 'template1.vhdx' 'commit' *> $null
+    Assert (-not (Test-Path "$top/RewindTest/disks/probe.vhdx")) 'commit leaves no probe file'
     Restart-Mock
-    Assert ((Get-Content "$top/RewindTest/sessions/a.vhdx") -match '1\.vhdx') 'commit moves A onto layer 1'
+    Assert ((Get-Content "$top/RewindTest/disks/a.vhdx") -match '1\.vhdx') 'commit moves A onto layer 1'
     Assert (-not (Invoke-Verify 6> $null)) 'verify fails when the update is missing'
     Set-Content "$top/REWIND-LAYER1.txt" 'x'
     Assert (Invoke-Verify 6> $null) 'verify passes when the update is present'

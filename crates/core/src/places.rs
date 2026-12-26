@@ -541,9 +541,8 @@ pub fn next_work(p: &dyn Platform) -> Result<Option<(Place, Work)>> {
             Stage::Cleaning => Work::DeleteOriginals,
             _ => continue,
         };
-        let shown = |f: PlaceFacts| f.attached || place.link.is_some();
-        let ready = |f: PlaceFacts| f.found && (shown(f) || work != Work::DeleteOriginals);
-        if p.place_facts(place).is_ok_and(ready) {
+        let ready = |f: PlaceFacts| f.found && (f.attached || work != Work::DeleteOriginals);
+        if place.link.is_some() || p.place_facts(place).is_ok_and(ready) {
             return Ok(Some((place.clone(), work)));
         }
     }
@@ -902,7 +901,7 @@ fn problem(place: &Place, facts: PlaceFacts) -> Option<String> {
     let target = &place.target;
     if place.stage == Stage::Returned {
         None
-    } else if !facts.found {
+    } else if !facts.found && place.link.is_none() {
         Some(format!(
             "{target} is missing. Check that its disk is connected, then restart the PC."
         ))
@@ -1047,7 +1046,7 @@ pub fn fill_places(
         let staying = !matches!(
             place.stage,
             Stage::CopyingOut | Stage::CopiedOut | Stage::Returned
-        );
+        ) || place.failed.is_some();
         status.folders.push(Folder {
             id: place.id,
             path: path.clone(),
@@ -1077,7 +1076,8 @@ pub fn fill_places(
     status.old_copies = state.map_or(vec![], |s| outside::old_copies(s, booted));
 
     let problems = listed.iter().filter_map(|p| match p.link {
-        Some(_) if !(p.stage.on_disk() && p.stage != Stage::Moved && visible(p)) => failure(p),
+        Some(_) if !visible(p) || !p.stage.on_disk() => failure(p),
+        Some(_) if p.stage == Stage::Moved && seen(p).found => None,
         _ => problem(p, seen(p)),
     });
     let problems: Vec<_> = problems.collect();

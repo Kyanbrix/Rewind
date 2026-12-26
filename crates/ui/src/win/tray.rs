@@ -6,7 +6,7 @@ use crate::{
     model::{State, StatusResult},
     report,
     runner::{Backend, Rewind},
-    tray::{self, Answer, Input, Reminder},
+    tray::{self, Answer, Input, Reminder, Warning},
 };
 use std::{cell::RefCell, env, error::Error, process::Command, sync::mpsc, thread};
 use windows::{
@@ -48,6 +48,9 @@ struct Tray {
     checking: bool,
     menu_open: bool,
     reminder: Reminder,
+    warning: Warning,
+    /// Something that has to be done soon.
+    hint: Option<String>,
     results: mpsc::Receiver<StatusResult>,
     sender: mpsc::Sender<StatusResult>,
     /// Sent by Windows when the taskbar starts again and has lost all icons.
@@ -106,6 +109,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         checking: false,
         menu_open: false,
         reminder: Reminder::default(),
+        warning: Warning::default(),
+        hint: None,
         results,
         sender,
         taskbar_created,
@@ -159,7 +164,8 @@ impl Tray {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = FROM_ICON;
         data.hIcon = self.icon;
-        fill(&mut data.szTip, tray::tip(self.state));
+        let tip = tray::tip_with(self.state, self.hint.as_deref());
+        fill(&mut data.szTip, &tip);
         // SAFETY: `data` is complete and has its size in it.
         unsafe {
             if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
@@ -200,9 +206,13 @@ impl Tray {
         while let Ok(status) = self.results.try_recv() {
             self.checking = false;
             let now = super::uptime();
+            self.hint = status.as_ref().ok().and_then(|s| s.warning.clone());
             self.show(State::now(Some(&status), now));
             if self.reminder.is_due(self.state, now) {
                 self.remind();
+            }
+            if self.warning.is_due(self.state) {
+                open();
             }
             let next = self.state.recheck().as_millis() as u32;
             // SAFETY: a timer of our own window. The same number replaces the old one.

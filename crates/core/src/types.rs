@@ -1,7 +1,7 @@
 use crate::status::DriveMode;
 use serde::{Deserialize, Serialize};
 
-/// Number of a layer: `layers\<id>.vhdx`, with its empty child in `templates\<id>.vhdx`.
+/// Number of a layer: `disks\layer-<id>.vhdx`, with its empty child in `disks\template-<id>.vhdx`.
 pub type LayerId = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +194,7 @@ pub struct FolderFacts {
 /// Cheap to read, because every `status` asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaceFacts {
-    /// The real volume is there.
+    /// The real volume is there. For a folder on C:, see the end of `platform.rs`.
     pub found: bool,
     /// The letter or folder shows a disk of Rewind right now, and nobody replaced the folder.
     pub attached: bool,

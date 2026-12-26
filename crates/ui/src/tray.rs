@@ -3,7 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::{icon::Kind, model::State};
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 pub const OPEN: &str = "Open Rewind (staff only)";
 pub const REMINDER_TITLE: &str = "This PC is THAWED";
@@ -14,7 +14,7 @@ pub fn icon(state: State) -> Kind {
     match state {
         State::Frozen => Kind::Frozen,
         State::Thawed => Kind::Thawed,
-        State::Problem => Kind::Problem,
+        State::Problem | State::Unprotected => Kind::Problem,
         _ => Kind::Busy,
     }
 }
@@ -25,9 +25,23 @@ pub fn tip(state: State) -> &'static str {
         State::Thawed => "THAWED. Changes are kept. For staff only.",
         State::Problem => "Please tell the staff: this PC needs a check.",
         State::Saving | State::Restarting => "Saving. Do not switch off this PC.",
+        State::Unprotected => "NOT PROTECTED. Do not let customers use this PC.",
         State::Original => "Original Windows. For staff only.",
         State::NotSetUp => "Rewind is not set up on this PC.",
         State::Unknown | State::Checking | State::GettingReady => "Rewind is checking this PC.",
+    }
+}
+
+/// The tip, with the first sentence of something that has to be done soon.
+pub fn tip_with(state: State, warning: Option<&str>) -> Cow<'static, str> {
+    let sentence = warning.and_then(|text| text.split_inclusive(". ").next());
+    match (sentence, state) {
+        (Some(sentence), State::Frozen | State::Thawed | State::Original) => {
+            // Windows shows 127 characters.
+            let sentence: String = sentence.trim().chars().take(80).collect();
+            format!("{}. {sentence} Please tell the staff.", state.word()).into()
+        }
+        _ => tip(state).into(),
     }
 }
 
@@ -38,6 +52,7 @@ pub fn title(state: State) -> &'static str {
         State::Thawed => "This PC is THAWED",
         State::Saving | State::Restarting => "This PC is saving changes",
         State::Problem => "This PC needs a check",
+        State::Unprotected => "This PC is not protected",
         State::Original => "Original Windows",
         State::NotSetUp => "Rewind is not set up",
         State::Unknown | State::Checking | State::GettingReady => "Checking this PC",
@@ -97,16 +112,31 @@ impl Reminder {
     }
 }
 
+/// Opens the window by itself, once after every sign-in, if the PC is not protected.
+#[derive(Debug, Default)]
+pub struct Warning {
+    shown: bool,
+}
+
+impl Warning {
+    pub fn is_due(&mut self, state: State) -> bool {
+        let due = state == State::Unprotected && !self.shown;
+        self.shown |= due;
+        due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [State; 10] = [
+    const ALL: [State; 11] = [
         State::Frozen,
         State::Thawed,
         State::Saving,
         State::NotSetUp,
         State::Original,
+        State::Unprotected,
         State::Problem,
         State::Unknown,
         State::Checking,
@@ -157,5 +187,35 @@ mod tests {
         assert!(!reminder.is_due(State::Unknown, minutes(31)));
         assert!(reminder.is_due(State::Thawed, minutes(32)));
         assert!(!reminder.is_due(State::Frozen, minutes(90)));
+    }
+
+    #[test]
+    fn only_an_unprotected_pc_opens_the_window_and_only_once() {
+        for state in ALL {
+            let mut warning = Warning::default();
+            assert_eq!(warning.is_due(state), state == State::Unprotected);
+            assert!(!warning.is_due(state));
+        }
+        let mut warning = Warning::default();
+        assert!(!warning.is_due(State::Checking));
+        assert!(warning.is_due(State::Unprotected));
+    }
+
+    #[test]
+    fn a_warning_is_in_the_tip_and_does_not_hide_the_state() {
+        let text = "The disk is getting full. 45 GB of free space is needed on the real disk.";
+        assert_eq!(
+            tip_with(State::Frozen, Some(text)),
+            "FROZEN. The disk is getting full. Please tell the staff."
+        );
+        assert_eq!(tip_with(State::Problem, Some(text)), tip(State::Problem));
+        assert_eq!(tip_with(State::Frozen, None), tip(State::Frozen));
+        let long = "x".repeat(300);
+        assert!(
+            tip_with(State::Original, Some(&long))
+                .encode_utf16()
+                .count()
+                < 128
+        );
     }
 }

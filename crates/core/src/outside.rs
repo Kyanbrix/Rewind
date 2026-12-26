@@ -93,9 +93,13 @@ pub(crate) fn start(p: &mut dyn Platform, id: PlaceId, booted: Booted) -> Result
                 save(p, place.clone())?;
             }
             let linked = p.link(&place);
+            let facts = p.place_facts(&place)?;
             place.stage = match &linked {
-                Err(_) if !p.place_facts(&place)?.attached => Stage::Copied,
-                _ => Stage::Proven,
+                Err(_) if facts.attached => Stage::Proven,
+                Err(_) if facts.found => Stage::Copied,
+                // Out of its place. Only calling `link` again may go on from here.
+                Err(_) => return linked,
+                Ok(()) => Stage::Proven,
             };
             save(p, place)?;
             linked

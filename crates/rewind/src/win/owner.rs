@@ -1,13 +1,12 @@
 //! Asks for the owner password and keeps its record on the real disk.
 
-use super::{files, load_config, save_config};
+use super::{files, load_config, now, save_config};
 use crate::cli::Command;
 use crate::password::{self, Caller, Passwords, Record, Secret};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Setup makes this folder readable for administrators and SYSTEM only.
 pub const FOLDER: &str = "owner";
@@ -91,7 +90,7 @@ pub fn unlock(root: &Path, passwords: &Passwords, caller: Caller) -> Result<()> 
     let text = fs::read(&path).context("Could not read the saved password")?;
     let mut record: Record =
         serde_json::from_slice(&text).context("The saved password is damaged")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = now()?;
     record.unlock(password, caller, now, |record| save(root, record))
 }
 

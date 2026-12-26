@@ -56,11 +56,17 @@ pub fn flush_volume(path: &Path) -> Result<()> {
         bail!("No drive letter in {}", path.display());
     };
     let drive = drive.as_os_str().to_string_lossy();
-    // Either `C:` or a volume without a letter, `\\?\Volume{...}`.
-    let device = if drive.starts_with(r"\\") {
-        drive.into_owned()
+    flush_device(&drive)
+}
+
+/// `volume` is `C:`, `\\?\Volume{...}` or `\Device\HarddiskVolume1`.
+pub fn flush_device(volume: &str) -> Result<()> {
+    let device = if volume.starts_with(r"\\") {
+        volume.to_string()
+    } else if volume.starts_with('\\') {
+        format!(r"\\?\GLOBALROOT{volume}")
     } else {
-        format!(r"\\.\{drive}")
+        format!(r"\\.\{volume}")
     };
     OpenOptions::new()
         .write(true)

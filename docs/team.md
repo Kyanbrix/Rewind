@@ -149,13 +149,13 @@ All need the owner password. All except `folders add` work through the pipe with
 - **Page file:** before a drive is frozen, make sure no page file is on it, and that the PC still has a working one elsewhere. Otherwise refuse with the reason.
 - **Hard links** inside a drive or folder must stay hard links after the move, or the move is refused. Contents are compared after copying.
 - **Order of delivery:** Windows freezing first, then drives, then folders. A later part never delays testing of an earlier one.
-- **Always THAWED folders on C: can also be added and changed after setup**, because the owner asked for every setting to stay editable. Only while the PC is THAWED. The files are copied to the real disk, compared, and the folder in the thawed layer is then replaced by a link; it becomes final with "Freeze PC". Power loss at any point leaves one complete, visible copy. "Delete changes" or "Undo last update" brings the older folder inside Windows back and never deletes the files outside. Removing such a folder copies its files back into the thawed layer first, and is refused if they do not fit. Delivered with the folders feature, after drives.
+- **Always THAWED folders on C: can also be added and changed after setup**, because the owner asked for every setting to stay editable. Only while the PC is THAWED. The files are copied to the real disk, compared, and the folder in the thawed layer is then replaced by a link; it becomes final with "Freeze PC". Power loss at any point leaves the files complete. If it happens between the two renames, the folder's path is missing until the service finishes the swap at the next start. "Delete changes" or "Undo last update" brings the older folder inside Windows back and never deletes the files outside. Removing such a folder copies its files back into the thawed layer first, and is refused if they do not fit. Delivered with the folders feature, after drives.
 - **Add a folder** asks for the owner password again in the administrator window. Accepted: passing it between windows would open a new way to attack it.
 
 ### Where Always THAWED folders on C: live when added after setup
 
-- Every added folder gets a new location, `C:\Rewind\outside\<number>`. A number is never used twice, and nothing is ever copied over an existing copy, also not over the same folder in the original Windows. Folders chosen in setup stay where they are.
-- A copy that no visible folder uses is an **old copy**. It can be deleted only when no remaining layer links to it and the owner confirms. While an older layer still needs it, it is listed with "Needed for Undo last update" and cannot be deleted.
+- Every added folder gets a new location, `C:\Rewind\outside\<number>`. A number is never used twice, and nothing is ever copied over an existing copy, also not over the same folder in the original Windows. Folders chosen in setup stay where they are. They can be taken off the list too; Rewind never deletes or moves their files in the original Windows.
+- A copy that no visible folder uses is an **old copy**. It can be deleted only when no remaining layer links to it and the owner confirms. A copy that was never shown, because the move was cancelled, is deleted without asking. While an older layer still needs it, it is listed with "Needed for Undo last update" and cannot be deleted.
 - `Status.old_copies` lists id, original path, size, and whether an older layer needs it. Command: `folders delete-copy ID`, with the owner password, allowed through the pipe.
 - **Permissions:** the copy keeps those of the original folder, so games can still update from a customer's account, while `C:\Rewind` itself stays closed to customers. They must not be able to list, rename or replace `outside\<number>`.
 - **Uninstall never deletes these files.** It moves copies in use and old copies to `C:\Files kept by Rewind\<number> <folder name>`, and tells the owner where they are. It overwrites nothing in the original Windows.
@@ -174,3 +174,9 @@ If the boot manager cannot start Rewind's disks, it starts the original Windows 
 - Setup also registers the tray in the original Windows. Uninstall removes it.
 - If the original Windows was started without the `original` command, Rewind opens a window at sign-in for every user: "ORIGINAL. This PC is not protected. Do not let customers use it." It names the boot manager's reason if it can be read, and offers "Restart PC" and "Repair Rewind".
 - The owner's guide says: give the original Windows account a password and no automatic sign-in, so that customers cannot use it.
+
+## Disk space warning
+
+`Status.warning` tells the owner about something that will become a problem, such as a real disk that fills up: GB needed and GB free. The PC still counts as FROZEN or THAWED. When the next start would no longer fit, it becomes `protection: Problem` instead. The window shows the warning below the band, and the tray shows it only to staff wording: "Please tell the staff: this PC needs a check."
+
+The window recognises these texts, so do not change them without the UI: `problem` starting with "The disk is too full.", and setup's refusal containing "A smaller disk fits: --size-gb N". The suggested size will become the smallest sensible one, because the size may count twice after a power cut.

@@ -22,6 +22,9 @@ pub enum Protection {
 pub struct Status {
     pub protection: Protection,
     pub problem: Option<String>,
+    /// Something the owner should do soon, in words for the owner. The PC is still protected.
+    #[serde(default)]
+    pub warning: Option<String>,
     pub layer: Option<LayerId>,
     pub layer_count: u32,
     pub can_roll_back: bool,

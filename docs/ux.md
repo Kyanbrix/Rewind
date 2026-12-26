@@ -57,13 +57,33 @@ If a word is too wide, shrink only that word until it fits. Never wrap it.
 | Finishing | SAVING | two round arrows | `#4A5663`, white | "Do not switch off this PC." |
 | Not installed | NOT SET UP | ring with a bar across the middle | `#4A5663`, white | "Rewind is not set up on this PC." |
 | Original | ORIGINAL | PC screen on a stand, outline | `#4A5663`, white | "This is the original Windows. Not for customers." |
+| Original, nobody asked for it (`protection` Problem, `booted` Original) | ORIGINAL | triangle with "!" | `#B3201F`, white | "This PC is not protected. Do not let customers use it." |
 | Problem | PROBLEM | triangle with "!" | `#B3201F`, white | "Do not let customers use this PC." |
 | Status failed | UNKNOWN | "?" in a disc | `#4A5663`, white | "Do not let customers use this PC yet." |
 | Checking | CHECKING | two round arrows | `#4A5663`, white | "Please wait." |
 | Restarting | RESTARTING | two round arrows | `#4A5663`, white | "Do not switch off this PC." |
 
 Never write "NOT FROZEN": from far away it reads as FROZEN.
-"PROBLEM" in the first 2 minutes after Windows starts is shown as CHECKING with "Rewind is getting ready.", because the service needs a moment at every start. After 2 minutes, show PROBLEM. While CHECKING, look again every 5 seconds.
+"PROBLEM" in the first 2 minutes after Windows starts is shown as CHECKING with "Rewind is getting ready.", because the service needs a moment at every start. After 2 minutes, show PROBLEM. While CHECKING, look again every 5 seconds. This wait does not apply to the original Windows: that warning is shown at once.
+
+### Do this soon
+
+`warning` is something to do soon, such as a disk that is filling up. The PC is still protected, so the band does not change. Home shows a box with an INK bar under the heading, or under the red `problem` box: "Do this soon" and the text as it is. While FROZEN, the heading is then only "Ready for customers." The tray tip is the state, the first sentence of `warning`, and "Please tell the staff."
+
+If `problem` starts with "The disk is too full.", a restart can make it worse: no main button, and "Restart PC" comes after the other actions, with "Only after you have made room." Every question that leads to a restart then starts with "The disk is too full. After a restart Windows may not start. Make room first."
+
+If setup refuses and names a smaller size, the page says "A size of 57 GB fits. It is chosen below now." and that size is filled in.
+
+### Not protected
+
+If the PC starts the original Windows and nobody asked for it, the tray opens the window by itself, once after every sign-in and for every user. No password and no Windows question comes first, or a customer could press "No" and nobody would see the warning.
+
+- Box with a red bar: the text of `problem`. If there is none: "The Windows for customers did not start. This is the original Windows."
+- Main button "Restart PC": "Try this first." It asks as usual and needs no password.
+- "Repair Rewind": "Use this if the warning comes back after a restart. Windows asks for an administrator, then Rewind asks for the owner password." It opens Rewind as administrator with the Sign in page. Home there has "Restart PC" and "Repair Rewind" first.
+- Tray: the Problem icon, "NOT PROTECTED. Do not let customers use this PC."
+
+A start of the original Windows that somebody asked for keeps the grey band.
 
 ### After restart
 
@@ -246,7 +266,7 @@ Heading: "Step 1 of 2: What to keep". No second heading above it. The form and i
 
 **Step 1 of setup** has the slim band and three parts: "Other drives", "Folders with their own setting" and "Space for Windows and programs". Three drives must fit at 880 x 580 without scrolling. Intro: "After setup, everything on drive C: is wiped at every restart, also the desktop and Documents."
 - Drives and folders use the same rows as the page below. "Change" switches between Always THAWED (default) and FROZEN at once, without a question. Folders have "Remove".
-- No drives: "This PC has no other drives."
+- No drives: "No other drive can be frozen on this PC now. Drives that are not listed are never wiped."
 
 ### Drives and folders
 Opened with a button on Home. The text beside it says which drives are not wiped while the PC is FROZEN: "Drive D: is always THAWED. Its files are not wiped." Otherwise: "Choose what is wiped at a restart and what stays."

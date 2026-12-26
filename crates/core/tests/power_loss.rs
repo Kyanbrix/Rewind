@@ -216,6 +216,7 @@ fn random_histories() {
     };
     for _ in 0..300 {
         let mut sim = Sim::new();
+        sim.plug_pulled = random(2) == 0;
         let mut rest = frozen(&[]);
         for step in 0..60 {
             if rest.thawed && random(2) == 0 {
@@ -346,4 +347,22 @@ fn status_tells_the_truth() {
         engine::status(None, Booted::Original, false).protection,
         Protection::NotInstalled
     );
+}
+
+/// After a power cut the session that ran keeps its full size, until it is replaced.
+#[test]
+fn the_used_session_is_replaced_first() {
+    let mut sim = Sim::new();
+    sim.plug_pulled = true;
+    for _ in 0..4 {
+        sim.start_from_menu(BootTarget::Session(sim.state.fresh));
+        assert_eq!(sim.full_disks(), 2);
+        // Marking the running session comes first. A cut there must not let it pass as clean.
+        let mut cut = sim.clone();
+        cut.fuse = Some(2);
+        assert!(engine::on_boot(&mut cut).is_err());
+        assert_eq!(cut.full_disks(), 1);
+        assert!(cut.session_used().unwrap());
+        engine::on_boot(&mut sim).unwrap();
+    }
 }

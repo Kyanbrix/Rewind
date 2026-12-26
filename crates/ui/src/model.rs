@@ -20,6 +20,8 @@ pub enum State {
     Saving,
     NotSetUp,
     Original,
+    /// The original Windows, and nobody asked for it.
+    Unprotected,
     Problem,
     Unknown,
     Checking,
@@ -41,6 +43,8 @@ impl State {
                 Protection::Thawed => State::Thawed,
                 Protection::Finishing => State::Saving,
                 Protection::Original => State::Original,
+                // Waiting does not change this.
+                Protection::Problem if is_original(status) => State::Unprotected,
                 Protection::Problem if uptime < GETTING_READY => State::GettingReady,
                 Protection::Problem => State::Problem,
             },
@@ -53,7 +57,7 @@ impl State {
             State::Thawed => "THAWED",
             State::Saving => "SAVING",
             State::NotSetUp => "NOT SET UP",
-            State::Original => "ORIGINAL",
+            State::Original | State::Unprotected => "ORIGINAL",
             State::Problem => "PROBLEM",
             State::Unknown => "UNKNOWN",
             State::Checking | State::GettingReady => "CHECKING",
@@ -67,6 +71,7 @@ impl State {
             State::Thawed | State::Problem => "Do not let customers use this PC.",
             State::Saving | State::Restarting => "Do not switch off this PC.",
             State::NotSetUp => "Rewind is not set up on this PC.",
+            State::Unprotected => "This PC is not protected. Do not let customers use it.",
             State::Original => "This is the original Windows. Not for customers.",
             State::Unknown => "Do not let customers use this PC yet.",
             State::Checking => "Please wait.",
@@ -212,6 +217,9 @@ impl Action {
             Action::Restart => "Use this when you are done here.",
             Action::Original => "To repair or remove Rewind, or to set a new password.",
             Action::Rescue | Action::Place(_) => "",
+            Action::Repair if now == Protection::Problem => {
+                "Use this if the warning comes back after a restart."
+            }
             Action::Repair => "Use this if the Windows for customers does not start.",
             Action::Remove => "Customers\u{2019} changes will not be wiped any more.",
         }
@@ -353,10 +361,20 @@ impl Action {
             *lost += " FROZEN drives and folders also go back to how they were before that \
                       update, but never to before you last set them to FROZEN.";
         }
+        let restarts = !matches!(self, Action::Setup | Action::Place(_));
+        let then = if restarts && is_too_full(status) {
+            format!(
+                "The disk is too full. After a restart Windows may not start. Make room first.\n\n\
+                 {then}"
+            )
+            .into()
+        } else {
+            then.into()
+        };
         Some(Confirmation {
             title: title.into(),
             lost,
-            then: then.into(),
+            then,
             confirm,
         })
     }
@@ -380,23 +398,40 @@ pub fn offered(status: &Status) -> Vec<Action> {
         Protection::Frozen => [Some(Action::Thaw), roll_back, None, None],
         Protection::Thawed => [Some(Action::Freeze), Some(Action::Discard), None, None],
         // Repair, discard and roll back work from here when the usual Windows does not start.
-        Protection::Original => [
+        _ if is_original(status) => [
             Some(Action::Restart),
             Some(Action::Repair),
             discard,
             roll_back,
         ],
-        Protection::Problem => [Some(Action::Restart), discard, roll_back, None],
+        // The next start may fail, so nothing leads to a restart first.
+        _ if is_too_full(status) => [discard, roll_back, Some(Action::Restart), None],
+        _ => [Some(Action::Restart), discard, roll_back, None],
     };
     actions.into_iter().flatten().collect()
 }
 
 /// `rewind.exe` refuses to repair or remove anywhere but in the original Windows.
-pub fn more_actions(protection: Protection) -> &'static [Action] {
-    match protection {
+pub fn more_actions(status: &Status) -> &'static [Action] {
+    match status.protection {
         Protection::NotInstalled | Protection::Finishing => &[],
-        Protection::Original => &[Action::Repair, Action::Remove],
+        _ if is_original(status) => &[Action::Repair, Action::Remove],
         _ => &[Action::Original],
+    }
+}
+
+/// `rewind.exe` says it in words only.
+pub fn is_too_full(status: &Status) -> bool {
+    let problem = status.problem.as_deref().unwrap_or_default();
+    status.protection == Protection::Problem && problem.starts_with("The disk is too full.")
+}
+
+/// Rewind reports a problem if nobody asked for the original Windows.
+pub fn is_original(status: &Status) -> bool {
+    match status.protection {
+        Protection::Original => true,
+        Protection::Problem => status.booted == Booted::Original,
+        _ => false,
     }
 }
 
@@ -405,9 +440,13 @@ fn has_unsaved_layer(status: &Status) -> bool {
     matches!(status.next_boot, Some(BootTarget::Layer(_)))
 }
 
-pub fn heading(protection: Protection) -> &'static str {
-    match protection {
+pub fn heading(status: &Status) -> &'static str {
+    match status.protection {
+        Protection::Problem if is_original(status) => {
+            "The Windows for customers did not start. This is the original Windows."
+        }
         Protection::NotInstalled => "Rewind is not set up on this PC.",
+        Protection::Frozen if status.warning.is_some() => "Ready for customers.",
         Protection::Frozen => "Ready for customers. You do not need to do anything.",
         Protection::Thawed => "Finished installing and updating? Freeze this PC.",
         Protection::Finishing => "Saving your changes. Please wait.",
@@ -506,6 +545,26 @@ pub fn refused(failure: Failure) -> Refused {
     }
 }
 
+/// Setup names its options in a refusal. Returns words for the page, and the size that would fit.
+pub fn setup_refusal(message: &str) -> (String, Option<u32>) {
+    const SIZE: &str = "A smaller disk fits: --size-gb ";
+    let words = message.replace(
+        "Use --keep-outside for game folders, or a larger --size-gb.",
+        "Add the games folders on this page, or choose a larger size.",
+    );
+    let Some((before, after)) = words.split_once(SIZE) else {
+        return (words, None);
+    };
+    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (number, rest) = after.split_at(digits);
+    let Ok(size) = number.parse() else {
+        return (words, None);
+    };
+    let rest = rest.trim_start_matches('.');
+    let text = format!("{before}A size of {size} GB fits. It is chosen below now.{rest}");
+    (text, Some(size))
+}
+
 /// `rewind.exe` refuses to freeze the PC while files are half moved. That is a next step and not an
 /// error.
 pub fn must_restart_first(action: Action, failure: &Failure) -> bool {
@@ -527,10 +586,12 @@ pub fn elapsed(seconds: u64) -> String {
 }
 
 /// Only the original Windows needs an administrator, because there is no Rewind service that does
-/// the work. In FROZEN and THAWED the owner password is enough.
+/// the work. In FROZEN and THAWED the owner password is enough. The warning that this PC is not
+/// protected must be visible to everyone, so there it is asked for later.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn needs_administrator(status: &StatusResult) -> bool {
-    matches!(status, Ok(status) if status.booted == Booted::Original)
+    matches!(status, Ok(status) if status.booted == Booted::Original
+        && status.protection != Protection::Problem)
 }
 
 /// Something went wrong, in words for the owner. `detail` is for whoever helps them.
@@ -649,6 +710,7 @@ mod tests {
         Status {
             protection,
             problem: None,
+            warning: None,
             layer: Some(1),
             layer_count: 2,
             can_roll_back: false,
@@ -786,7 +848,7 @@ mod tests {
             let mut s = status(protection);
             s.can_roll_back = true;
             s.next_boot = Some(BootTarget::Layer(1));
-            let shown = [offered(&s), more_actions(protection).to_vec()].concat();
+            let shown = [offered(&s), more_actions(&s).to_vec()].concat();
             let original = protection == Original;
             assert_eq!(shown.contains(&Action::Repair), original);
             assert_eq!(shown.contains(&Action::Remove), original);
@@ -1134,5 +1196,49 @@ mod tests {
         assert!(!must_restart_first(Action::Thaw, &first));
         let full = failure("There is not enough free space.");
         assert!(!must_restart_first(Action::Freeze, &full));
+    }
+
+    #[test]
+    fn an_unwanted_original_windows_is_a_warning_at_once() {
+        let mut wanted = status(Original);
+        wanted.booted = Booted::Original;
+        let mut unwanted = wanted.clone();
+        unwanted.protection = Problem;
+        for uptime in [Duration::ZERO, LATER] {
+            let now = |status: &Status| State::now(Some(&Ok(status.clone())), uptime);
+            assert_eq!(now(&wanted), State::Original);
+            assert_eq!(now(&unwanted), State::Unprotected);
+        }
+        assert_eq!(offered(&unwanted)[..2], [Action::Restart, Action::Repair]);
+        assert_eq!(offered(&unwanted), offered(&wanted));
+        // Otherwise "No" to the question of Windows would hide the warning.
+        assert!(needs_administrator(&Ok(wanted)));
+        assert!(!needs_administrator(&Ok(unwanted)));
+    }
+
+    #[test]
+    fn a_full_disk_does_not_push_a_restart() {
+        let mut full = status(Problem);
+        full.problem = Some("The disk is too full. After a restart Windows may not start.".into());
+        full.can_roll_back = true;
+        assert_eq!(offered(&full), [Action::RollBack, Action::Restart]);
+        let then = |status: &Status| Action::Restart.confirmation(status, "").unwrap().then;
+        assert!(then(&full).contains("may not start"));
+        assert!(!then(&status(Problem)).contains("may not start"));
+        assert_eq!(offered(&status(Problem))[0], Action::Restart);
+    }
+
+    #[test]
+    fn a_refused_setup_names_the_size_that_fits() {
+        let text = "124 GB of free space is needed for a 64 GB disk. There are 117 GB. A smaller \
+                    disk fits: --size-gb 57.";
+        let (words, size) = setup_refusal(text);
+        assert_eq!(size, Some(57));
+        assert!(words.ends_with("There are 117 GB. A size of 57 GB fits. It is chosen below now."));
+        let (words, size) = setup_refusal(
+            "Too many for a 64 GB disk. Use --keep-outside for game folders, or a larger --size-gb.",
+        );
+        assert!(size.is_none() && !words.contains("--"), "{words}");
+        assert_eq!(setup_refusal("Other."), ("Other.".into(), None));
     }
 }

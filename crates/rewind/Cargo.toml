@@ -3,6 +3,10 @@ name = "rewind"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Freezing other drives. Off until it has been tested on real Windows.
+drives = []
+
 [dependencies]
 rewind-core.workspace = true
 anyhow.workspace = true

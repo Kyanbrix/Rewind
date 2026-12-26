@@ -47,7 +47,7 @@ function Test-Admin {
 }
 
 function Get-BootVhd {
-    # The file Windows is running from, such as \RewindTest\sessions\a.vhdx, or $null on a normal disk.
+    # The file Windows is running from, such as \RewindTest\disks\a.vhdx, or $null on a normal disk.
     # Without /v, bcdedit shows 'partition=C:' for the running entry even when it is a virtual disk.
     foreach ($line in (Invoke-Native 'bcdedit.exe' @('/enum', '{current}', '/v'))) {
         if ($line -match 'vhd=\[[^\]]*\](\\[^,]+)') { return $Matches[1].Trim() }
@@ -91,6 +91,7 @@ function Copy-Safely([string]$From, [string]$To) {
     Set-ItemProperty -LiteralPath "$To.tmp" -Name IsReadOnly -Value $false
     Sync-File "$To.tmp"
     Move-Item -LiteralPath "$To.tmp" -Destination $To -Force
+    Sync-File $To
 }
 
 function New-ChildDisk([string]$Path, [string]$Parent) {
@@ -122,8 +123,23 @@ function New-BootEntry([string]$Name, [string]$VhdPath) {
     $id
 }
 
+function Sync-BootPartition {
+    # bcdedit returns before its change is on the disk. A power cut within seconds would bring back the old default.
+    # The boot settings are a registry hive: write the hive out first, then flush the volume it is on.
+    if (-not ('RewindTest.Native' -as [type])) {
+        Add-Type -Namespace RewindTest -Name Native -MemberDefinition '[DllImport("advapi32.dll")] public static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);'
+    }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('BCD00000000')
+    try { $code = [RewindTest.Native]::RegFlushKey($key.Handle) } finally { $key.Dispose() }
+    if ($code -ne 0) { throw "The boot settings could not be written to the disk (code $code)." }
+    foreach ($part in @(Get-Partition | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}')) {
+        Write-VolumeCache -Path ($part.AccessPaths | Where-Object { $_ -like '\\?\Volume*' } | Select-Object -First 1)
+    }
+}
+
 function Set-DefaultEntry([string]$Id) {
     Invoke-Native 'bcdedit.exe' @('/default', $Id) | Out-Null
+    Sync-BootPartition
 }
 
 function Assert-OriginalWindows {
@@ -131,7 +147,7 @@ function Assert-OriginalWindows {
 }
 
 function Get-Session([string]$BootVhd) {
-    if ($BootVhd -match "^\\$FolderName\\sessions\\([ab])\.vhdx$") { return $Matches[1].ToLower() }
+    if ($BootVhd -match "^\\$FolderName\\disks\\([ab])\.vhdx$") { return $Matches[1].ToLower() }
     throw "This step must run from test session A or B. Windows is running from: $(if ($BootVhd) { $BootVhd } else { 'the original disk' })"
 }
 
@@ -260,7 +276,7 @@ function Invoke-Install {
         if (-not (Test-Path -LiteralPath (Join-Path $env:SystemDrive $name.Trim('\')))) { throw "Folder to keep outside not found: $name" }
     }
     $mounted = $false; $attached = $false; $image = $null
-    $base = Join-Path $root 'layers\0.vhdx'
+    $base = Join-Path $root 'disks\0.vhdx'
     try {
         if (-not $CopyThisPC) {
             if ($Iso -match '^([A-Za-z]):\\?$') { $isoLetter = $Matches[1] }
@@ -285,7 +301,8 @@ function Invoke-Install {
             Timeout = $timeout; Hibernate = $hibernate; Sealed = $false
             EntryBase = ''; EntryA = ''; EntryB = ''; Expect = ''; ExpectSession = ''; Snapshot = ''
         }
-        foreach ($dir in 'layers', 'templates', 'sessions') { New-Item -ItemType Directory -Path (Join-Path $root $dir) | Out-Null }
+        # The boot manager only finds a parent disk in the same folder as its child (else 0xC03A000D, without any message).
+        New-Item -ItemType Directory -Path (Join-Path $root 'disks') | Out-Null
         # Saved before anything else changes, so 'cleanup' can undo a failed install.
         Save-Config $root $config
         Invoke-Native 'bcdedit.exe' @('/export', (Join-Path $root 'bcd-backup')) | Out-Null
@@ -331,9 +348,9 @@ function Invoke-Seal {
     Assert-OriginalWindows
     $root = Find-Root; $config = Read-Config $root
     if ($config.Sealed) { throw 'Already sealed.' }
-    $base = Join-Path $root 'layers\0.vhdx'
-    $layer1 = Join-Path $root 'layers\1.vhdx'
-    $template = Join-Path $root 'templates\0.vhdx'
+    $base = Join-Path $root 'disks\0.vhdx'
+    $layer1 = Join-Path $root 'disks\1.vhdx'
+    $template = Join-Path $root 'disks\template0.vhdx'
 
     New-ChildDisk $template $base
     New-ChildDisk $layer1 $base
@@ -350,14 +367,14 @@ function Invoke-Seal {
     finally { Dismount-DiskImage -ImagePath $layer1 | Out-Null }
     Remove-Item -LiteralPath $access -Force
 
-    foreach ($s in 'a', 'b') { Copy-Safely $template (Join-Path $root "sessions\$s.vhdx") }
+    foreach ($s in 'a', 'b') { Copy-Safely $template (Join-Path $root "disks\$s.vhdx") }
     # Booting layer 0 again would change it and break every disk built on top of it.
     Set-ItemProperty -LiteralPath $base -Name IsReadOnly -Value $true
     Invoke-Native 'bcdedit.exe' @('/delete', $config.EntryBase) | Out-Null
     $config.EntryBase = ''
-    $config.EntryA = New-BootEntry 'Rewind test - session A' (Join-Path $root 'sessions\a.vhdx')
+    $config.EntryA = New-BootEntry 'Rewind test - session A' (Join-Path $root 'disks\a.vhdx')
     Save-Config $root $config
-    $config.EntryB = New-BootEntry 'Rewind test - session B' (Join-Path $root 'sessions\b.vhdx')
+    $config.EntryB = New-BootEntry 'Rewind test - session B' (Join-Path $root 'disks\b.vhdx')
     $config.Sealed = $true; $config.Expect = 'reset'; $config.ExpectSession = 'a'
     Save-Config $root $config
     Set-DefaultEntry $config.EntryA
@@ -369,18 +386,18 @@ function Switch-Session([string]$TemplateName, [string]$Expect) {
     $current = Get-Session (Get-BootVhd)
     $other = if ($current -eq 'a') { 'b' } else { 'a' }
     if ($Expect -eq 'commit') {
-        $template = Join-Path $root "templates\$TemplateName"
+        $template = Join-Path $root "disks\$TemplateName"
         if (Test-Path -LiteralPath $template) { throw 'The commit test was already done. Use reset.' }
-        New-ChildDisk $template (Join-Path $root 'layers\1.vhdx')
+        New-ChildDisk $template (Join-Path $root 'disks\1.vhdx')
         Write-Host 'PASS: made a child of a closed layer while that layer''s parent is open.'
-        $probe = Join-Path $root 'templates\probe.vhdx'
-        try { New-ChildDisk $probe (Join-Path $root 'layers\0.vhdx'); Write-Host 'INFO: a child of an OPEN layer can also be made here.' }
+        $probe = Join-Path $root 'disks\probe.vhdx'
+        try { New-ChildDisk $probe (Join-Path $root 'disks\0.vhdx'); Write-Host 'INFO: a child of an OPEN layer can also be made here.' }
         catch { Write-Host 'INFO: a child of an OPEN layer cannot be made, as Microsoft says.' }
         if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force }
     }
     # Stands in for whatever a customer leaves behind.
     Set-Content -LiteralPath "$env:SystemDrive\REWIND-MARKER.txt" -Value "Written in session $current"
-    $time = Measure-Command { Copy-Safely (Join-Path $root "templates\$TemplateName") (Join-Path $root "sessions\$other.vhdx") }
+    $time = Measure-Command { Copy-Safely (Join-Path $root "disks\$TemplateName") (Join-Path $root "disks\$other.vhdx") }
     $config.Expect = $Expect; $config.ExpectSession = $other
     Save-Config $root $config
     Set-DefaultEntry $(if ($other -eq 'a') { $config.EntryA } else { $config.EntryB })
@@ -441,8 +458,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         'install' { Invoke-Install }
         'seal' { Invoke-Seal }
         'status' { Invoke-Status }
-        'reset' { Switch-Session '0.vhdx' 'reset' }
-        'commit' { Switch-Session '1.vhdx' 'commit' }
+        'reset' { Switch-Session 'template0.vhdx' 'reset' }
+        'commit' { Switch-Session 'template1.vhdx' 'commit' }
         'verify' { $ok = Invoke-Verify }
         'cleanup' { Invoke-Cleanup }
     } }

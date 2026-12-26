@@ -7,11 +7,13 @@ use anyhow::{Result, bail};
 use rewind_core::engine;
 use rewind_core::platform::Platform;
 use rewind_core::status::Outcome;
+use rewind_core::store::{Paths, parent_beside};
 use rewind_core::types::{
     BootTarget, Booted, DiskId, DriveFacts, FolderFacts, LayerId, Mode, Place, PlaceFacts, PlaceId,
     Session, Stage, State, Target,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 pub type Content = BTreeSet<u32>;
 
@@ -19,6 +21,8 @@ pub const GB: u64 = 1 << 30;
 
 /// Written by a customer into every throwaway disk. Must never be seen after a restart.
 const JUNK: u32 = 999;
+/// In a folder that a program made while the right one was out of its place.
+pub const STRAY: u32 = 998;
 
 #[derive(Clone, Debug)]
 struct PlaceFile {
@@ -129,6 +133,11 @@ pub struct Sim {
     pub ops: usize,
     /// The boot menu ignores `set_default`.
     pub stuck_default: bool,
+    /// Nobody shuts the PC down. The plug is pulled before every start that Rewind did not ask for.
+    pub plug_pulled: bool,
+    /// Disks at their full size. The disk that Windows runs from grows to it, and only a normal
+    /// shutdown shrinks it again.
+    full: Vec<Booted>,
     pub places: BTreeMap<String, SimPlace>,
     /// Copies of folders on C:, and whether they are complete.
     pub copies: BTreeMap<PlaceId, (Content, bool)>,
@@ -140,6 +149,12 @@ pub struct Sim {
     /// Files in folders on C: are in use, or cannot be read.
     pub c_in_use: bool,
     pub c_unreadable: bool,
+    /// The folder on C: cannot be put back after a failed swap.
+    pub c_undo_fails: bool,
+    /// A program makes a new folder where one is missing, before the service starts.
+    pub early_program: bool,
+    /// New folders that were in the way. They must be kept.
+    pub strays: Vec<Content>,
     /// The owner must be told about exactly these places.
     pub expected_problems: Vec<String>,
     pub refresh_fails: bool,
@@ -196,6 +211,8 @@ impl Sim {
             rebooting: false,
             ops: 0,
             stuck_default: false,
+            plug_pulled: false,
+            full: vec![],
             places: BTreeMap::new(),
             copies: BTreeMap::new(),
             kept: BTreeMap::new(),
@@ -203,6 +220,9 @@ impl Sim {
             c_is_fixed: false,
             c_in_use: false,
             c_unreadable: false,
+            c_undo_fails: false,
+            early_program: false,
+            strays: vec![],
             expected_problems: vec![],
             refresh_fails: false,
             worker: true,
@@ -293,6 +313,15 @@ impl Sim {
         place.id
     }
 
+    fn set_stray_aside(&mut self, place: &Place) -> Result<()> {
+        if let OnC::Folder(content) = self.folder(place).shown.clone() {
+            self.operation()?;
+            self.folder(place).shown = OnC::Nothing;
+            self.strays.push(content);
+        }
+        Ok(())
+    }
+
     fn cut_now(&self) -> bool {
         self.on && self.fuse == Some(0)
     }
@@ -337,6 +366,10 @@ impl Sim {
         self.places[name].view == View::Originals
     }
 
+    pub fn full_disks(&self) -> usize {
+        self.full.len()
+    }
+
     pub fn restarting(&self) -> bool {
         self.rebooting
     }
@@ -373,7 +406,13 @@ impl Sim {
         };
         for (name, folder) in on_c {
             let seen = match folder.shown {
-                OnC::Nothing => panic!("{name} is not there"),
+                OnC::Nothing => {
+                    assert!(
+                        self.expected_problems.contains(&name),
+                        "{name} is not there"
+                    );
+                    continue;
+                }
                 OnC::Folder(content) => (thawed, content),
                 OnC::Copy(id) => {
                     let (content, complete) = &self.copies[&id];
@@ -537,7 +576,29 @@ impl SimPlace {
     }
 }
 
+/// The path to its parent that Windows stores in a new child disk.
+fn stored_parent(child: &Path, parent: &Path) -> String {
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
+    let (from, to) = (child.parent().unwrap(), parent.parent().unwrap());
+    if from == to {
+        return format!(r".\{}", name(parent));
+    }
+    format!(r"..\{}\{}", name(to), name(parent))
+}
+
 impl Sim {
+    /// The boot manager finds a parent only in the folder of its child. `child` was copied from the
+    /// template of its parent, so it has the path that was right for the template.
+    fn check_folders(&self, child: &Path, parent: LayerId) {
+        let paths = Paths::new("Rewind");
+        let stored = stored_parent(&paths.template(parent), &paths.layer(parent));
+        let found = parent_beside(&stored).map(|name| child.with_file_name(name));
+        assert_eq!(found, Some(paths.layer(parent)), "{child:?} does not boot");
+        if let Some(next) = self.layers[&parent].parent {
+            self.check_folders(&paths.layer(parent), next.layer);
+        }
+    }
+
     fn check_link(&self, link: Link, what: &str) {
         let layer = self
             .layers
@@ -554,9 +615,14 @@ impl Sim {
     }
 
     fn check_bootable(&self, target: BootTarget) {
+        let paths = Paths::new("Rewind");
         match target {
             BootTarget::Original => {}
-            BootTarget::Session(s) => self.check_link(self.sessions[&key(s)].link, "session"),
+            BootTarget::Session(s) => {
+                let link = self.sessions[&key(s)].link;
+                self.check_link(link, "session");
+                self.check_folders(&paths.session(s), link.layer);
+            }
             BootTarget::Layer(id) => {
                 assert_eq!(
                     self.maintenance_entry,
@@ -569,6 +635,7 @@ impl Sim {
                     .unwrap_or_else(|| panic!("layer {id} is gone"));
                 if let Some(parent) = disk.parent {
                     self.check_link(parent, "layer");
+                    self.check_folders(&paths.layer(id), parent.layer);
                 }
                 assert!(
                     !self.has_children(id),
@@ -617,6 +684,9 @@ impl Sim {
     }
 
     fn power_on(&mut self, target: BootTarget) {
+        if self.on && (self.rebooting || !self.plug_pulled) {
+            self.full.retain(|disk| *disk != self.booted);
+        }
         (self.on, self.rebooting) = (true, false);
         self.clean_start = true;
         self.booted = match target {
@@ -635,6 +705,25 @@ impl Sim {
                 Booted::Session(s)
             }
         };
+        if self.booted != Booted::Original && !self.full.contains(&self.booted) {
+            self.full.push(self.booted);
+        }
+        // Accepted: a cut after discard, another in the session after it, and a third at its automatic
+        // restart. The dropped layer cannot be deleted before that restart.
+        let kept = self.state.chain(self.state.layer());
+        let dropped = |disk: &Booted| matches!(disk, Booted::Layer(id) if !kept.contains(id));
+        let full = self.full.iter();
+        let full: Vec<_> = full
+            .filter(|disk| self.state.used_boots == 0 || !dropped(disk))
+            .collect();
+        assert!(full.len() <= 2, "no space for {full:?}, {:?}", self.state);
+        if self.early_program && self.booted != Booted::Original {
+            for folder in self.on_c().values_mut() {
+                if folder.shown == OnC::Nothing {
+                    folder.shown = OnC::Folder([STRAY].into());
+                }
+            }
+        }
         let hidden = self.hidden().cloned().unwrap_or_default();
         for (name, place) in &mut self.places {
             let no_letter = hidden.iter().any(|letter| *name == format!("{letter}:"));
@@ -663,6 +752,9 @@ impl Sim {
                 );
                 assert!(self.clean_start, "came to rest in a used session");
                 self.touch();
+                let full = &self.full;
+                let others = full.iter().any(|disk| *disk != self.booted);
+                assert!(!others, "still full: {full:?} in {:?}", self.booted);
                 let rest = self.rest();
                 if self.worker {
                     let worked = engine::finish_work(self);
@@ -773,6 +865,7 @@ impl Platform for Sim {
         self.check_link(link, "template");
         let hidden = self.layers[&layer].hidden.clone();
         let folders = self.layers[&layer].folders.clone();
+        self.full.retain(|disk| *disk != Booted::Session(session));
         self.sessions.insert(
             key(session),
             SessionDisk {
@@ -793,6 +886,8 @@ impl Platform for Sim {
         );
         let version = self.layers[&layer].version;
         self.templates.insert(layer, Link { layer, version });
+        // Not covered: a layer that was cut off and then locked in may stay full for good.
+        self.full.retain(|disk| *disk != Booted::Layer(layer));
         Ok(())
     }
     fn create_layer(&mut self, layer: LayerId, parent: LayerId) -> Result<()> {
@@ -828,6 +923,7 @@ impl Platform for Sim {
             "deleted open layer {layer}"
         );
         self.templates.remove(&layer);
+        self.full.retain(|disk| *disk != Booted::Layer(layer));
         assert!(
             !self.has_children(layer),
             "deleted layer {layer} under its children"
@@ -917,10 +1013,12 @@ impl Platform for Sim {
                 Booted::Layer(id) => Some(&self.layers[&id].folders),
                 Booted::Session(s) => Some(&self.sessions[&key(s)].folders),
             };
-            let shown = |f: &Folders| f[&place.target.to_string()].shown == OnC::Copy(id);
+            let folder = folders.map(|f| &f[&place.target.to_string()]);
+            let shown = folder.is_some_and(|f| f.shown == OnC::Copy(id));
+            let in_place = |f: &InWindows| f.shown != OnC::Nothing && f.aside.is_none();
             return Ok(PlaceFacts {
-                found: true,
-                attached: folders.is_some_and(shown) && self.copies.contains_key(&id),
+                found: shown || folder.is_some_and(in_place),
+                attached: shown && self.copies.contains_key(&id),
                 free_bytes: 500 * GB,
             });
         }
@@ -1160,6 +1258,9 @@ impl Platform for Sim {
     fn link(&mut self, place: &Place) -> Result<()> {
         self.check_thawed(place, Stage::Moved);
         let id = place.id;
+        if self.folder(place).aside.is_some() {
+            self.set_stray_aside(place)?;
+        }
         if let OnC::Folder(content) = self.folder(place).shown.clone() {
             if self.cut_now() {
                 self.copies.insert(id, (half(&content), false));
@@ -1172,6 +1273,9 @@ impl Platform for Sim {
             self.operation()?;
             let folder = self.folder(place);
             (folder.shown, folder.aside) = (OnC::Nothing, Some(content));
+        }
+        if self.c_undo_fails {
+            bail!("the folder could not be put back");
         }
         self.operation()?;
         assert!(self.copies[&id].1, "linked to an incomplete copy");
@@ -1199,6 +1303,11 @@ impl Platform for Sim {
             self.folder(place).returning = Some((content, true));
             self.operation()?;
             self.folder(place).shown = OnC::Nothing;
+        } else if self.folder(place).returning.is_some() {
+            self.set_stray_aside(place)?;
+        }
+        if self.c_undo_fails {
+            bail!("the link could not be put back");
         }
         self.operation()?;
         let folder = self.folder(place);
@@ -1286,6 +1395,11 @@ pub fn settle(mut sim: Sim, context: &str) -> Rest {
             );
         }
     }
+    let cancelled = |p: &Place| p.link.is_some() && p.stage == Stage::Returned;
+    assert!(
+        !sim.state.places.iter().any(cancelled),
+        "{context}: not cleaned up"
+    );
     let links = sim
         .state
         .places
@@ -1302,7 +1416,9 @@ pub fn settle(mut sim: Sim, context: &str) -> Rest {
 
 /// Cuts the power before every operation, and again before every operation of the recovery.
 pub fn cut_everywhere(start: Sim, command: Option<Command>, before: Rest, after: Rest) {
-    for restart in [true, false] {
+    for (restart, plug_pulled) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut start = start.clone();
+        start.plug_pulled = plug_pulled;
         let command = command.map(|c| (c, restart));
         let mut whole = start.clone();
         whole.ops = 0;

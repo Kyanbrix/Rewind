@@ -1,6 +1,9 @@
-use super::{bcd, disk, files, load_config, locate, log, native, places, registry, vhd};
+use super::{
+    bcd, disk, files, load_config, locate, log, native, now, places, registry, save_config,
+    system_drive, vhd,
+};
 use crate::bcd::{CHANGES, session_name};
-use crate::checks;
+use crate::checks::{self, Need};
 use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use rewind_core::platform::Platform;
@@ -9,7 +12,6 @@ use rewind_core::store::{self, Paths};
 use rewind_core::types::{
     BootTarget, Booted, DiskId, DriveFacts, LayerId, Place, PlaceFacts, Session, State,
 };
-use std::fs;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -44,20 +46,40 @@ impl Win {
         }
     }
 
-    pub fn check_thaw_space(&self) -> Result<()> {
+    /// Free bytes on the real disk, and how many the next starts need.
+    pub fn space(&self) -> Result<(u64, Need)> {
+        space_facts(self.paths.root(), &self.config, self.booted)
+    }
+
+    /// To be called before a thaw. Refuses if the disk is too full for it.
+    pub fn prepare_thaw(&mut self) -> Result<()> {
         // Thaw refuses to start from anything else, and explains why.
-        let Booted::Session(session) = self.booted else {
+        if !matches!(self.booted, Booted::Session(_)) {
             return Ok(());
-        };
-        let running = fs::metadata(self.paths.session(session)).map_or(0, |m| m.len());
-        let (free, _) = disk::space(self.paths.root())?;
-        checks::check_thaw_space(free, running, self.config.size_gb)
+        }
+        let (free, need) = self.space()?;
+        checks::check_thaw_space(free, need)?;
+        self.config.free_before_thaw = free_at_start();
+        save_config(self.paths.root(), &self.config)
+    }
+
+    /// Repair makes all other disks again, and checks them then.
+    pub fn check_layers(&self) -> Result<()> {
+        for layer in self.load_state()?.layers {
+            if let Some(parent) = layer.parent {
+                vhd::check_parent(&self.paths.layer(layer.id), &self.paths.layer(parent))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn start_original_once(&mut self, restart: bool) -> Result<Outcome> {
         if self.booted == Booted::Original {
             bail!("This is the original Windows already.");
         }
+        // First, or an original Windows that was wanted could look like a failure.
+        self.config.original_asked = now()?;
+        save_config(self.paths.root(), &self.config)?;
         bcd().start_once(&self.config.original)?;
         if restart {
             self.reboot()?;
@@ -75,6 +97,36 @@ impl Win {
         }
         Ok(())
     }
+}
+
+/// Free bytes on the real disk, and how many the next starts need. Works for every account.
+pub fn space_facts(root: &Path, config: &Config, booted: Booted) -> Result<(u64, Need)> {
+    // Thawed changes add up over several starts.
+    let before = match booted {
+        Booted::Original => None,
+        Booted::Session(_) => free_at_start(),
+        Booted::Layer(_) => config.free_before_thaw.or_else(free_at_start),
+    };
+    let changed = match before {
+        Some(before) => before.saturating_sub(free_inside()?),
+        None => 0,
+    };
+    let need = checks::need(booted == Booted::Original, changed, config.size_gb);
+    Ok((disk::space(root)?.0, need))
+}
+
+fn free_inside() -> Result<u64> {
+    Ok(disk::space(Path::new(&format!(r"{}\", system_drive())))?.0)
+}
+
+const FREE_AT_START: &str = "FreeAtStart";
+
+pub fn note_free_at_start() -> Result<()> {
+    registry::note_running(FREE_AT_START, &free_inside()?.to_string())
+}
+
+fn free_at_start() -> Option<u64> {
+    registry::running(FREE_AT_START)?.parse().ok()
 }
 
 /// Customers should not find the original Windows drive in the Explorer. Whatever needs it next
@@ -124,12 +176,14 @@ impl Platform for Win {
     }
 
     fn mark_session_used(&mut self) -> Result<()> {
-        registry::mark_session_used()
+        registry::mark_session_used()?;
+        files::flush_device(&system_drive())
     }
 
     fn refresh_session(&mut self, session: Session, layer: LayerId) -> Result<()> {
         self.not_running(Booted::Session(session))?;
-        files::copy_safely(&self.paths.template(layer), &self.paths.session(session))
+        let (template, layer) = (self.paths.template(layer), self.paths.layer(layer));
+        vhd::copy_child(&template, &self.paths.session(session), &layer)
     }
 
     fn create_template(&mut self, layer: LayerId) -> Result<()> {
@@ -146,7 +200,11 @@ impl Platform for Win {
         self.not_running(Booted::Layer(layer))?;
         files::delete(&self.paths.template(layer))?;
         let file = self.paths.layer(layer);
-        files::copy_safely(&self.paths.template(parent), &file)?;
+        vhd::copy_child(
+            &self.paths.template(parent),
+            &file,
+            &self.paths.layer(parent),
+        )?;
         bcd().ensure(CHANGES, &text(&file)).map(drop)
     }
 

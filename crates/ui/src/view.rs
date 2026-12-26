@@ -387,7 +387,16 @@ impl App {
             Err(failure) if model::must_restart_first(action, &failure) => {
                 self.notice = Some(Notice::RestartFirst(failure.message));
             }
-            Err(failure) => self.notice = Some(Notice::Failed(action, before, failure)),
+            Err(mut failure) => {
+                if action == Action::Setup {
+                    let (words, size) = model::setup_refusal(&failure.message);
+                    failure.message = words;
+                    if let Some(size) = size {
+                        self.setup.choose_size(size);
+                    }
+                }
+                self.notice = Some(Notice::Failed(action, before, failure));
+            }
         }
         if action == Action::Rescue {
             self.open(Page::Forgot);
@@ -462,7 +471,9 @@ impl App {
             Page::Confirm(Action::Setup) | Page::Password(PasswordPage::Create) => {
                 is(Protection::NotInstalled)
             }
-            Page::Password(PasswordPage::Reset) => is(Protection::Original),
+            // Windows lets everybody restart the PC too.
+            Page::Confirm(Action::Restart) if self.state() == State::Unprotected => true,
+            Page::Password(PasswordPage::Reset) => self.known().is_some_and(model::is_original),
             Page::Places | Page::ThawFirst | Page::Administrator => {
                 let known = [
                     Protection::Frozen,
@@ -646,8 +657,7 @@ impl App {
         let status = self.known();
         let known = status.is_some();
         // In the original Windows there is a button that sets a new one.
-        let may_forget =
-            status.is_some_and(|s| s.password_set && s.protection != Protection::Original);
+        let may_forget = status.is_some_and(|s| s.password_set && !model::is_original(s));
         let is_waiting = matches!(self.state(), State::Saving | State::GettingReady);
         let is_setup = status.is_some_and(|s| s.protection == Protection::NotInstalled);
         let signed_in = self.access.is_some();
@@ -732,11 +742,38 @@ impl App {
                     self.setup_form(ui, &status);
                 });
             }
+            Some(Ok(status))
+                if self.access.is_none()
+                    && self.state() == State::Unprotected
+                    && !self.backend.is_administrator() =>
+            {
+                scrolling(ui, area, |ui| self.unprotected_screen(ui, &status));
+            }
             Some(Ok(status)) if self.access.is_none() => self.sign_in_screen(ui, area, &status),
             Some(Ok(status)) => scrolling(ui, area, |ui| {
                 self.notice(ui);
                 self.main_screen(ui, &status);
             }),
+        }
+    }
+
+    /// For everybody who uses this PC, so nothing is asked first.
+    fn unprotected_screen(&mut self, ui: &mut Ui, status: &Status) {
+        self.notice(ui);
+        let text = status.problem.as_deref();
+        let text = text.unwrap_or_else(|| model::heading(status));
+        banner(ui, RED, |ui| text_block(ui, strong(text, 17.0)));
+        ui.add_space(8.0);
+        if row(ui, Action::Restart, status.protection, true) {
+            self.open(Page::Confirm(Action::Restart));
+        }
+        let text = "Use this if the warning comes back after a restart. Windows asks for an \
+                    administrator, then Rewind asks for the owner password.";
+        if row_with(ui, Action::Repair.label(), text, None, false).clicked() {
+            self.open_as_administrator(None);
+        }
+        if matches!(self.typed.message, password::Message::Failed(_)) {
+            self.message_line(ui, None);
         }
     }
 
@@ -746,7 +783,15 @@ impl App {
         }
         match &status.problem {
             Some(problem) => banner(ui, RED, |ui| text_block(ui, strong(problem, 17.0))),
-            None => heading(ui, model::heading(status.protection)),
+            None => heading(ui, model::heading(status)),
+        }
+        // Not red, because the PC is still protected.
+        if let Some(warning) = &status.warning {
+            ui.add_space(6.0);
+            banner(ui, INK, |ui| {
+                text_block(ui, strong("Do this soon", 17.0));
+                text_block(ui, regular(warning, 16.0));
+            });
         }
         ui.add_space(8.0);
         if status.protection == Protection::Finishing {
@@ -760,7 +805,14 @@ impl App {
             );
         }
         for (index, action) in model::offered(status).into_iter().enumerate() {
-            if row(ui, action, status.protection, index == 0) {
+            let used = if model::is_too_full(status) && action == Action::Restart {
+                let text = "Only after you have made room.";
+                row_with(ui, action.label(), text, None, false).clicked()
+            } else {
+                let main = index == 0 && !model::is_too_full(status);
+                row(ui, action, status.protection, main)
+            };
+            if used {
                 self.open(Page::Confirm(action));
             }
         }
@@ -771,7 +823,7 @@ impl App {
                 self.open(Page::Places);
             }
         }
-        if status.protection == Protection::Problem {
+        if self.state() == State::Problem && !model::is_too_full(status) {
             ui.add_space(6.0);
             text_block(
                 ui,
@@ -818,7 +870,7 @@ impl App {
             if change.clicked() {
                 next = Some(Page::Password(PasswordPage::Change));
             }
-            for &action in model::more_actions(status.protection) {
+            for &action in model::more_actions(status) {
                 if row(ui, action, status.protection, false) {
                     next = Some(Page::Confirm(action));
                 }

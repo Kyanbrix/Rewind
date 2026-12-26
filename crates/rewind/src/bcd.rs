@@ -20,7 +20,7 @@ pub fn session_name(session: Session) -> &'static str {
 pub struct Vhd {
     /// `C:` or `\Device\HarddiskVolume3`.
     pub volume: String,
-    /// `\Rewind\sessions\a.vhdx`
+    /// `\Rewind\disks\session-a.vhdx`
     pub path: String,
 }
 
@@ -111,6 +111,18 @@ pub fn parse(text: &str) -> Vec<Entry> {
 fn timeout_in(text: &str) -> Option<u32> {
     text.lines()
         .find_map(|l| l.strip_prefix("timeout")?.trim().parse().ok())
+}
+
+/// Whether bcdedit changes the boot settings with these arguments.
+pub fn is_change(args: &[&str]) -> bool {
+    !matches!(args.first(), None | Some(&"/enum" | &"/export"))
+}
+
+/// The volume that holds the boot settings, such as `\Device\HarddiskVolume1`, from the output of
+/// `bcdedit /enum {bootmgr} /v`.
+pub fn boot_volume(text: &str) -> Option<&str> {
+    let (_, volume) = text.lines().find_map(|l| l.split_once("partition="))?;
+    Some(volume.trim())
 }
 
 /// `R` runs bcdedit with these arguments and returns what it printed.
@@ -273,20 +285,53 @@ impl<R: Fn(&[&str]) -> Result<String>> Bcd<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_which_commands_must_reach_the_disk() {
+        for args in [
+            vec!["/enum", "{current}", "/v"],
+            vec!["/export", "file"],
+            vec![],
+        ] {
+            assert!(!is_change(&args), "{args:?}");
+        }
+        for args in [
+            "/default",
+            "/set",
+            "/copy",
+            "/delete",
+            "/deletevalue",
+            "/timeout",
+            "/bootsequence",
+        ] {
+            assert!(is_change(&[args, "x"]), "{args}");
+        }
+    }
+
+    #[test]
+    fn finds_the_volume_of_the_boot_manager() {
+        let text = "Windows-Start-Manager\r\n---------------------\r\n\
+                    Bezeichner              {9dea862c-5cdd-4e70-acc1-f32b344d4795}\r\n\
+                    device                  partition=\\Device\\HarddiskVolume1\r\n\
+                    path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi\r\n";
+        assert_eq!(boot_volume(text), Some(r"\Device\HarddiskVolume1"));
+        assert_eq!(boot_volume("device   partition=S:"), Some("S:"));
+        assert_eq!(boot_volume("device   unknown"), None);
+    }
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
     const ORIGINAL: &str = "{11111111-1111-1111-1111-111111111111}";
-    const FILE_A: &str = r"C:\Rewind\sessions\a.vhdx";
+    const FILE_A: &str = r"C:\Rewind\disks\session-a.vhdx";
 
     const GERMAN: &str = "\r\n\
 Windows-Startladeprogramm\r\n\
 -------------------------\r\n\
 Bezeichner              {b2721d73-1db4-4c62-bf78-c548a880142d}\r\n\
-device                  vhd=[D:]\\Rewind\\sessions\\a.vhdx,locate=custom:12000002\r\n\
+device                  vhd=[D:]\\Rewind\\disks\\session-a.vhdx,locate=custom:12000002\r\n\
 path                    \\Windows\\system32\\winload.efi\r\n\
 description             Rewind session A\r\n\
-osdevice                vhd=[D:]\\Rewind\\sessions\\a.vhdx,locate=custom:22000002\r\n\
+osdevice                vhd=[D:]\\Rewind\\disks\\session-a.vhdx,locate=custom:22000002\r\n\
 resumeobject            {11111111-2222-3333-4444-555555555555}\r\n\
 \r\n\
 Windows-Startladeprogramm\r\n\
@@ -301,7 +346,7 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
         assert_eq!(entries[0].id, "{b2721d73-1db4-4c62-bf78-c548a880142d}");
         let vhd = Vhd {
             volume: "D:".into(),
-            path: r"\Rewind\sessions\a.vhdx".into(),
+            path: r"\Rewind\disks\session-a.vhdx".into(),
         };
         assert_eq!(entries[0].vhds, [vhd.clone(), vhd.clone()]);
         assert!(entries[0].starts(&vhd) && entries[0].is_ours());
@@ -310,9 +355,10 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
 
     #[test]
     fn a_volume_without_a_letter() {
-        let v = vhd_in(r"device   vhd=[\Device\HarddiskVolume3]\Rewind\layers\1.vhdx").unwrap();
+        let v =
+            vhd_in(r"device   vhd=[\Device\HarddiskVolume3]\Rewind\disks\layer-1.vhdx").unwrap();
         assert_eq!(v.volume, r"\Device\HarddiskVolume3");
-        assert_eq!(v.path, r"\Rewind\layers\1.vhdx");
+        assert_eq!(v.path, r"\Rewind\disks\layer-1.vhdx");
     }
 
     #[test]
@@ -338,7 +384,10 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
     fn paths_need_a_letter() {
         assert!(vhd_of(r"\\?\Volume{x}\Rewind").is_err());
         assert!(vhd_of("C:").is_err());
-        assert_eq!(vhd_of(FILE_A).unwrap().path, r"\Rewind\sessions\a.vhdx");
+        assert_eq!(
+            vhd_of(FILE_A).unwrap().path,
+            r"\Rewind\disks\session-a.vhdx"
+        );
     }
 
     /// A small stand-in for bcdedit.exe.
@@ -426,13 +475,14 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
         let id = bcd.ensure(SESSION_A, FILE_A).unwrap();
         assert_eq!(bcd.ensure(SESSION_A, FILE_A).unwrap(), id);
         assert_eq!(
-            bcd.ensure(SESSION_A, r"D:\Rewind\sessions\a.vhdx").unwrap(),
+            bcd.ensure(SESSION_A, r"D:\Rewind\disks\session-a.vhdx")
+                .unwrap(),
             id
         );
         assert_eq!(fake.borrow().entries.len(), 2);
         assert_eq!(
             fake.borrow().entries[&id]["osdevice"],
-            r"vhd=[D:]\Rewind\sessions\a.vhdx"
+            r"vhd=[D:]\Rewind\disks\session-a.vhdx"
         );
         assert_eq!(fake.borrow().default, ORIGINAL);
     }
@@ -452,12 +502,12 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
     fn the_changes_entry_is_kept_while_it_is_the_default() {
         let fake = Fake::new();
         let bcd = Bcd::new(|args: &[&str]| fake.borrow_mut().run(args));
-        let file = r"C:\Rewind\layers\1.vhdx";
+        let file = r"C:\Rewind\disks\layer-1.vhdx";
         let id = bcd.ensure(CHANGES, file).unwrap();
         bcd.set_default(&id).unwrap();
         assert!(bcd.remove_changes(file).is_err());
         bcd.set_default(ORIGINAL).unwrap();
-        bcd.remove_changes(r"C:\Rewind\layers\2.vhdx").unwrap();
+        bcd.remove_changes(r"C:\Rewind\disks\layer-2.vhdx").unwrap();
         assert_eq!(fake.borrow().entries.len(), 2);
         bcd.remove_changes(file).unwrap();
         assert_eq!(fake.borrow().entries.len(), 1);
@@ -467,7 +517,9 @@ device                  partition=\\Device\\HarddiskVolume3\r\n";
     fn an_unused_changes_entry_is_removed() {
         let fake = Fake::new();
         let bcd = Bcd::new(|args: &[&str]| fake.borrow_mut().run(args));
-        let id = bcd.ensure(CHANGES, r"C:\Rewind\layers\1.vhdx").unwrap();
+        let id = bcd
+            .ensure(CHANGES, r"C:\Rewind\disks\layer-1.vhdx")
+            .unwrap();
         bcd.set_default(&id).unwrap();
         bcd.remove_unused_changes().unwrap();
         fake.borrow_mut().current = id.clone();

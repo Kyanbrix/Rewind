@@ -1,8 +1,9 @@
 //! Virtual disk files.
 
 use super::{disk, files, native};
+use crate::vhdx;
 use anyhow::{Context, Result, bail};
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -49,7 +50,25 @@ pub fn create_child(path: &Path, parent: &Path) -> Result<()> {
         .ok()
         .with_context(|| format!("Could not create a child disk of {}", parent.display()))?;
     unsafe { CloseHandle(handle) }?;
+    check_parent(&new, parent)?;
     files::put(&new, path)
+}
+
+/// Copies an empty child of `parent`.
+pub fn copy_child(from: &Path, to: &Path, parent: &Path) -> Result<()> {
+    files::copy_safely(from, to)?;
+    check_parent(to, parent)
+}
+
+/// Fails unless Windows can start from a child of `parent`.
+pub fn check_parent(child: &Path, parent: &Path) -> Result<()> {
+    let show = || format!("Could not use {}", child.display());
+    if child.parent() != parent.parent() {
+        bail!("{} is not next to {}", child.display(), parent.display());
+    }
+    let name = parent.file_name().unwrap_or_default().to_string_lossy();
+    let mut disk = File::open(child).with_context(show)?;
+    vhdx::check_parent(&mut disk, &name).with_context(show)
 }
 
 /// Creates an empty NTFS disk of at most `size_mb`. The path needs a drive letter, because

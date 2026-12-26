@@ -805,6 +805,7 @@ fn random_histories_with_places() {
     let mut done = [0; 11];
     for _ in 0..400 {
         let mut sim = Sim::with(&[D, INSIDE]);
+        sim.plug_pulled = random(2) == 0;
         let mut before = timeline(&mut sim, None).unwrap();
         for step in 100..150 {
             for name in [D, INSIDE] {

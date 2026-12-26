@@ -416,7 +416,7 @@ pub fn colors(state: State) -> (Color32, Color32) {
     match state {
         State::Frozen => (BLUE, Color32::WHITE),
         State::Thawed => (AMBER, INK),
-        State::Problem => (RED, Color32::WHITE),
+        State::Problem | State::Unprotected => (RED, Color32::WHITE),
         _ => (SLATE, Color32::WHITE),
     }
 }
@@ -518,7 +518,7 @@ pub fn draw_symbol(ui: &Ui, state: State, area: Rect, ink: Color32, back: Color3
             line(vec![at(0.5, 0.72), at(0.5, 0.86)], 0.12, ink);
             line(vec![at(0.28, 0.88), at(0.72, 0.88)], 0.08, ink);
         }
-        State::Problem => {
+        State::Problem | State::Unprotected => {
             let corners = vec![at(0.5, 0.08), at(0.97, 0.92), at(0.03, 0.92)];
             painter.add(Shape::convex_polygon(
                 corners,

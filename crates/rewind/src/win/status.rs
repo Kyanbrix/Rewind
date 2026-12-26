@@ -1,5 +1,7 @@
+use super::platform::space_facts;
 use super::{disk, is_admin, load_config, locate, places, registry, system_drive};
-use crate::checks::{self, GB};
+use crate::checks::{self, GB, Space};
+use crate::cli::DRIVES;
 use crate::config::Config;
 use crate::names::{self, CONFIG, FOLDER};
 use anyhow::{Context, Result, bail};
@@ -8,6 +10,9 @@ use rewind_core::status::{Protection, Status};
 use rewind_core::store::{self, Paths};
 use rewind_core::types::{Booted, State};
 use std::path::{Path, PathBuf};
+
+const FELL_BACK: &str = "Rewind did not start, so this PC runs the original Windows and is not protected. \
+    Do not let customers use it. Restart the PC. If this comes back, repair Rewind.";
 
 pub fn read() -> Result<Status> {
     let mut problem = registry::running("Problem");
@@ -23,7 +28,8 @@ pub fn read() -> Result<Status> {
     });
     let used = matches!(booted, Booted::Session(_)) && registry::session_used()?;
     let mut status = engine::status(None, booted, used);
-    if root.is_none() {
+    let mut space = Space::Enough;
+    if root.is_none() && DRIVES {
         // For the choice during setup.
         engine::fill_places(&mut status, None, &places::all_drives(&[], None), &[], &[]);
     }
@@ -32,10 +38,21 @@ pub fn read() -> Result<Status> {
             Ok((state, config)) => {
                 status = engine::status(Some(&state), booted, used);
                 status.password_set = config.password_set;
+                if booted == Booted::Original
+                    && checks::fell_back(config.original_asked, registry::last_stop())
+                {
+                    problem = Some(FELL_BACK.into());
+                }
+                let (free, need) = space_facts(root, &config, booted)?;
+                space = checks::space(free, need);
                 let seen: Vec<_> = (state.places.iter())
                     .filter_map(|p| Some((p.id, places::facts(p).ok()?)))
                     .collect();
-                let drives = places::all_drives(&state.places, Some(root));
+                let drives = if DRIVES {
+                    places::all_drives(&state.places, Some(root))
+                } else {
+                    vec![]
+                };
                 let outside: Vec<_> = (config.keep_outside.iter())
                     .map(|folder| format!(r"C:\{folder}"))
                     .collect();
@@ -47,6 +64,21 @@ pub fn read() -> Result<Status> {
     if problem.is_some() {
         status.protection = Protection::Problem;
         status.problem = problem;
+    }
+    match space {
+        Space::Enough => {}
+        Space::Low(text) => status.warning = Some(text),
+        // Somebody at the original Windows wants to be there. `Problem` would say otherwise.
+        Space::Full(text) if status.protection == Protection::Original => {
+            status.warning = Some(text);
+        }
+        Space::Full(text) => {
+            status.protection = Protection::Problem;
+            status.problem = Some(match status.problem.take() {
+                Some(other) => format!("{other} {text}"),
+                None => text,
+            });
+        }
     }
     status.windows = checks::windows_name(
         registry::build(),

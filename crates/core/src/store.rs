@@ -18,22 +18,36 @@ impl Paths {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Holds every disk that Windows starts from, and nothing else. The boot manager finds the
+    /// parent of a disk only in the same folder.
+    pub fn disks(&self) -> PathBuf {
+        self.root.join("disks")
+    }
     pub fn layer(&self, id: LayerId) -> PathBuf {
-        self.root.join("layers").join(format!("{id}.vhdx"))
+        self.disks().join(format!("layer-{id}.vhdx"))
     }
     pub fn template(&self, id: LayerId) -> PathBuf {
-        self.root.join("templates").join(format!("{id}.vhdx"))
+        self.disks().join(format!("template-{id}.vhdx"))
     }
     pub fn session(&self, session: Session) -> PathBuf {
         let name = match session {
-            Session::A => "a.vhdx",
-            Session::B => "b.vhdx",
+            Session::A => "session-a.vhdx",
+            Session::B => "session-b.vhdx",
         };
-        self.root.join("sessions").join(name)
+        self.disks().join(name)
     }
     pub fn state(&self) -> PathBuf {
         self.root.join("state.json")
     }
+}
+
+/// The file name in the parent path that is stored in a child disk. `None` if the parent is not
+/// simply in the same folder as the child: the boot manager would not find it, and would start the
+/// original Windows without a message.
+pub fn parent_beside(stored: &str) -> Option<&str> {
+    let name = stored.strip_prefix(r".\").unwrap_or(stored);
+    let plain = !name.contains(['\\', '/', ':']) && !name.trim_matches(['.', ' ']).is_empty();
+    plain.then_some(name)
 }
 
 /// The files of a drive or folder, on its real volume. For a folder on C:, `folder` is the copy.
@@ -206,9 +220,41 @@ mod tests {
     #[test]
     fn paths() {
         let paths = Paths::new("root");
-        assert_eq!(paths.layer(3), Path::new("root/layers/3.vhdx"));
-        assert_eq!(paths.template(3), Path::new("root/templates/3.vhdx"));
-        assert_eq!(paths.session(Session::A), Path::new("root/sessions/a.vhdx"));
-        assert_eq!(paths.session(Session::B), Path::new("root/sessions/b.vhdx"));
+        assert_eq!(paths.layer(3), Path::new("root/disks/layer-3.vhdx"));
+        assert_eq!(paths.template(3), Path::new("root/disks/template-3.vhdx"));
+        assert_eq!(
+            paths.session(Session::A),
+            Path::new("root/disks/session-a.vhdx")
+        );
+        assert_eq!(
+            paths.session(Session::B),
+            Path::new("root/disks/session-b.vhdx")
+        );
+    }
+
+    #[test]
+    fn parents_must_be_in_the_same_folder() {
+        for good in ["layer-0.vhdx", r".\layer-0.vhdx"] {
+            assert_eq!(parent_beside(good), Some("layer-0.vhdx"));
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            r".\",
+            r".\..",
+            r".\.\layer-0.vhdx",
+            r"..\layers\0.vhdx",
+            r"..\layer-0.vhdx",
+            r"disks\layer-0.vhdx",
+            r".\disks\layer-0.vhdx",
+            "disks/layer-0.vhdx",
+            r"\layer-0.vhdx",
+            r"C:\Rewind\disks\layer-0.vhdx",
+            "C:layer-0.vhdx",
+            r"\\?\Volume{1}\Rewind\disks\layer-0.vhdx",
+        ] {
+            assert_eq!(parent_beside(bad), None, "{bad}");
+        }
     }
 }

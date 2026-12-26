@@ -1,3 +1,4 @@
+use crate::checks::SMALLEST_DISK;
 use clap::{Parser, Subcommand, ValueEnum};
 use rewind_core::status::{Drive, DriveMode, Protection, Status};
 
@@ -28,7 +29,7 @@ pub enum Command {
     /// Copy this PC's Windows into Rewind
     Setup {
         /// Largest size the copied Windows can grow to
-        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(30..=2000))]
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(i64::from(SMALLEST_DISK)..=2000))]
         size_gb: u32,
         /// Folder on this drive that stays outside and is never reset, such as Games
         #[arg(long, value_name = "FOLDER")]
@@ -98,6 +99,23 @@ impl From<Setting> for DriveMode {
     }
 }
 
+pub const DRIVES: bool = cfg!(feature = "drives");
+
+/// Refuses what this build cannot do safely yet.
+pub fn check_ready(command: &Command) -> anyhow::Result<()> {
+    let wants_drives = match command {
+        Command::Drives(_) => true,
+        Command::Setup { freeze_drive, .. } => !freeze_drive.is_empty(),
+        _ => false,
+    };
+    if wants_drives && !DRIVES {
+        anyhow::bail!(
+            "This version of Rewind cannot freeze other drives yet. Nothing was changed."
+        );
+    }
+    Ok(())
+}
+
 /// `D` or `D:`, never a path.
 fn letter(text: &str) -> Result<char, String> {
     match text.strip_suffix(':').unwrap_or(text).as_bytes() {
@@ -128,6 +146,9 @@ pub fn status_text(s: &Status) -> String {
     let mut out = format!("{state}\n");
     if let Some(problem) = &s.problem {
         out += &format!("Problem:     {problem}\n");
+    }
+    if let Some(warning) = &s.warning {
+        out += &format!("Warning:     {warning}\n");
     }
     if let Some(layer) = s.layer {
         out += &format!("Layer:       {layer} (of {})\n", s.layer_count);
@@ -203,6 +224,21 @@ mod tests {
                 yes: true
             }
         );
+    }
+
+    #[test]
+    fn drives_wait_for_their_tests() {
+        for (line, wants_drives) in [
+            ("rewind setup --yes", false),
+            ("rewind thaw", false),
+            ("rewind setup --freeze-drive D --yes", true),
+            ("rewind drives set D frozen", true),
+            ("rewind drives set D thawed", true),
+            ("rewind drives clean D", true),
+        ] {
+            let refused = check_ready(&parse(line).command).is_err();
+            assert_eq!(refused, wants_drives && !DRIVES, "{line}");
+        }
     }
 
     #[test]

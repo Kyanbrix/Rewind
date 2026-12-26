@@ -9,6 +9,7 @@ mod cli;
 mod config;
 mod names;
 mod password;
+mod vhdx;
 #[cfg(windows)]
 mod win;
 mod wire;

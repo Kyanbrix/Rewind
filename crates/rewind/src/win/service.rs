@@ -2,8 +2,9 @@
 
 use super::lock::Lock;
 use super::pipe::{self, Gate};
-use super::platform::Win;
+use super::platform::{self, Win};
 use super::{disk, is_admin, log, places, registry};
+use crate::checks::{self, GB, Space};
 use crate::names::{FOLDER, SERVICE, vhd_path};
 use anyhow::{Context, Result, bail};
 use rewind_core::engine;
@@ -11,6 +12,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -94,11 +96,33 @@ fn on_boot() -> Result<bool> {
     let Some(from) = vhd_path(win.booted) else {
         bail!("The service is running in the original Windows")
     };
+    // Only for the warning about a full disk, so it must not stop the rules.
+    if let Err(e) = platform::note_free_at_start() {
+        log::write(&win.paths, &format!("{e:#}"));
+    }
     let result = engine::on_boot(&mut win);
+    // Until here a session that was cut off still has its full size.
+    let seconds = unsafe { GetTickCount64() } / 1000;
     places::note_bitlocker()?;
     match &result {
-        Ok(o) => log::write(&win.paths, &format!("Started from {from}: {}", o.message)),
+        Ok(o) => log::write(
+            &win.paths,
+            &format!(
+                "Started from {from}: {} Done {seconds} s after Windows started.",
+                o.message
+            ),
+        ),
         Err(e) => log::write(&win.paths, &format!("Started from {from}, failed: {e:#}")),
+    }
+    match win.space() {
+        Ok((free, need)) => match checks::space(free, need) {
+            Space::Enough => log::write(
+                &win.paths,
+                &format!("{} GB are free on the real disk.", free / GB),
+            ),
+            Space::Low(text) | Space::Full(text) => log::write(&win.paths, &text),
+        },
+        Err(e) => log::write(&win.paths, &format!("{e:#}")),
     }
     registry::note_running("BootedFrom", &from)?;
     // Without the letter, which is taken away.

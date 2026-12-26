@@ -1,7 +1,8 @@
 use super::owner::{self, Source};
 use super::platform::Win;
 use super::{
-    bcd, done, files, load_config, log, native, places, powershell, save_config, system_drive, vhd,
+    bcd, done, files, load_config, log, native, places, powershell, registry, save_config,
+    system_drive, vhd,
 };
 use crate::cli::Command;
 use crate::config::Config;
@@ -63,6 +64,7 @@ pub fn undo(paths: &Paths, mut config: Config) -> Result<()> {
     let bcd = bcd();
     bcd.restore(&config.default, &config.original)?;
     bcd.set_timeout(config.timeout)?;
+    registry::start_tray(None)?;
     if config.hibernate {
         native("powercfg.exe", &["/hibernate", "on"])?;
     }
@@ -121,10 +123,9 @@ fn remove_files(paths: &Paths) -> Result<()> {
     for name in PROGRAMS {
         files::delete_program(&root.join(name))?;
     }
-    for folder in ["layers", "templates", "sessions"] {
-        for file in fs::read_dir(root.join(folder)).into_iter().flatten() {
-            files::delete(&file?.path())?;
-        }
+    // `remove_dir_all` below cannot delete the read-only ones.
+    for file in fs::read_dir(paths.disks()).into_iter().flatten() {
+        files::delete(&file?.path())?;
     }
     for entry in fs::read_dir(root)? {
         let entry = entry?;

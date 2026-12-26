@@ -16,9 +16,9 @@ pub trait Platform {
 
     /// Replaces a session disk with a copy of the layer's template. Never the running session.
     fn refresh_session(&mut self, session: Session, layer: LayerId) -> Result<()>;
-    /// Creates `templates\<layer>.vhdx`, an empty child. The layer must not be in use.
+    /// Creates `disks\template-<layer>.vhdx`, an empty child. The layer must not be in use.
     fn create_template(&mut self, layer: LayerId) -> Result<()>;
-    /// Creates `layers\<layer>.vhdx` as a copy of the parent's template and points the
+    /// Creates `disks\layer-<layer>.vhdx` as a copy of the parent's template and points the
     /// maintenance boot entry at it.
     fn create_layer(&mut self, layer: LayerId, parent: LayerId) -> Result<()>;
     /// Deletes a layer and its template. Succeeds if they are already gone.
@@ -122,7 +122,8 @@ pub trait Platform {
     // A folder on C: has no disks. The running Windows has a link to a copy on the real disk, at
     // `PlacePaths::folder`. The functions above that are used for it mean:
     // - `folder_facts`: free space is that of the real disk.
-    // - `place_facts`: `attached` is whether the path shows this copy.
+    // - `place_facts`: `attached` is whether the path shows this copy. `found` is false while the
+    //   folder is out of its place, see `link`, also if a new folder was made there meanwhile.
     // - `copy_in`: makes the copy, with the permissions of the folder.
     // - `check_copy_out`, `copy_out`: into the running Windows, out of sight, on the same volume as
     //   the folder. Disk 0 means the copy.
@@ -135,7 +136,8 @@ pub trait Platform {
     }
     /// At a start: copies what changed in the folder since `copy_in` and compares, then puts the
     /// link in place of the folder, then deletes the folder. Once the folder is out of its place,
-    /// nothing is copied any more. After an error the folder is where it was, or the link is there.
+    /// nothing is copied any more. After an error the folder is where it was, or the link is there,
+    /// or `found` is false. A new folder that a program made in the gap is set aside, never deleted.
     fn link(&mut self, _place: &Place) -> Result<()> {
         bail!(NO_PLACES)
     }

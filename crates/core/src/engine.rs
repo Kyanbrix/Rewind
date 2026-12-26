@@ -224,11 +224,12 @@ pub fn protection(
 }
 
 /// The part of [`Status`] that does not need Windows. `None` means Rewind is not installed.
-/// The caller fills in `windows`, `secure_boot` and `free_gb`, and calls [`fill_places`].
+/// The caller fills in `warning`, `windows`, `secure_boot` and `free_gb`, and calls [`fill_places`].
 pub fn status(state: Option<&State>, booted: Booted, session_used: bool) -> Status {
     let mut status = Status {
         protection: Protection::NotInstalled,
         problem: None,
+        warning: None,
         layer: None,
         layer_count: 0,
         can_roll_back: false,

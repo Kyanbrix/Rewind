@@ -6,8 +6,8 @@ use super::platform::Win;
 use super::uninstall::{remove_snapshot, undo};
 use super::vhd::Attached;
 use super::{
-    bcd, disk, files, load_config, locate, log, native, output_of, places, powershell, registry,
-    save_config, system_command, system_drive,
+    bcd, disk, files, load_config, locate, log, native, now, output_of, places, powershell,
+    registry, save_config, system_command, system_drive,
 };
 use crate::checks::{self, Facts};
 use crate::config::Config;
@@ -72,6 +72,10 @@ pub fn run(
         );
     }
     let mut blockers = checks::blockers(&facts);
+    // Everything after this relies on it.
+    if let Err(e) = super::flush_boot_settings() {
+        blockers.push(format!("The boot settings cannot be saved safely: {e:#}."));
+    }
     for &letter in freeze_drives {
         let facts = places::drive_facts(letter, &[], None)?;
         let reason = cannot_freeze_drive(&facts);
@@ -111,6 +115,7 @@ pub fn run(
     }
 
     let mut message = "Rewind is set up. After a restart, this PC runs from a throwaway session. \
+                       If the original Windows starts instead, this PC is not protected. \
                        To reach the original Windows later, run \"rewind original\"."
         .to_string();
     if checks::is_windows_11(registry::build()) {
@@ -194,6 +199,8 @@ fn read_settings(size_gb: u32, keep_outside: Vec<String>, drive: &str) -> Result
         keep_outside,
         snapshot: None,
         password_set: false,
+        original_asked: now()?,
+        free_before_thaw: None,
     })
 }
 
@@ -221,8 +228,9 @@ fn create_folder(paths: &Paths, config: &Config, password: &Record) -> Result<()
             rights[2],
         ],
     )?;
-    for folder in ["layers", "templates", "sessions", owner::FOLDER] {
-        fs::create_dir(root.join(folder)).with_context(|| format!("Could not create {folder}"))?;
+    for folder in [paths.disks(), root.join(owner::FOLDER)] {
+        fs::create_dir(&folder)
+            .with_context(|| format!("Could not create {}", folder.display()))?;
     }
     let private = root.join(owner::FOLDER);
     let name = private.to_string_lossy();
@@ -285,6 +293,11 @@ fn install(paths: &Paths, drive: &str, freeze_drives: &[char]) -> Result<()> {
             }
             log::write(paths, &outcome.message);
         }
+    }
+    // If Rewind's disks cannot start, Windows starts this one without a message.
+    let tray = root.join(PROGRAMS[1]);
+    if tray.exists() {
+        registry::start_tray(Some(&tray.to_string_lossy()))?;
     }
     // A menu would let customers start the original Windows.
     bcd().set_timeout(Some(0))?;

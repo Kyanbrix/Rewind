@@ -66,12 +66,20 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
         (_, Booted::Original) => {}
 
         (Mode::Maintenance(n), Booted::Layer(id)) if id == n => {
+            // After a power cut a session keeps its full size, and there is space for two disks.
+            // Nothing needs the sessions until freeze or discard, which rebuild them.
+            let refresh = |s| Action::Refresh(s, state.session_layer);
+            actions.extend([refresh(Session::A), refresh(Session::B)]);
             if state.used_boots > 0 {
                 actions.push(Action::Save(State {
                     used_boots: 0,
                     ..state.clone()
                 }));
             }
+        }
+        (Mode::Maintenance(n), Booted::Session(s)) => {
+            actions.push(Action::Refresh(s.other(), state.session_layer));
+            restart_into(BootTarget::Layer(n), state.clone(), &mut actions)
         }
         (Mode::Maintenance(n), _) => {
             restart_into(BootTarget::Layer(n), state.clone(), &mut actions)
@@ -115,11 +123,7 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
                 used_boots: 0,
                 ..state.clone()
             };
-            actions.extend([
-                Action::Refresh(other, n),
-                Action::Save(next.clone()),
-                Action::SetDefault(BootTarget::Session(other)),
-            ]);
+            actions.extend([Action::Refresh(other, n), Action::Save(next.clone())]);
 
             // Only here are both sessions known to be built on layer n.
             let keep = state.chain(n);
@@ -138,6 +142,8 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
                 actions.extend(old.into_iter().map(Action::DeleteLayer));
                 actions.push(Action::Save(next));
             }
+            // After the old layers are gone, because one of them can still have its full size.
+            actions.push(Action::SetDefault(BootTarget::Session(other)));
         }
     }
     actions
@@ -304,10 +310,10 @@ mod tests {
                 MarkUsed,
                 Refresh(B, 0),
                 Save(saved),
-                default,
                 DeleteLayer(2),
                 DeleteLayer(1),
-                Save(trimmed)
+                Save(trimmed),
+                default,
             ]
         );
     }
@@ -338,7 +344,8 @@ mod tests {
     #[test]
     fn maintenance() {
         let s = state(Mode::Maintenance(1), 0);
-        assert_eq!(on_boot(&s, Booted::Layer(1), false), []);
+        let refresh = [Refresh(A, 0), Refresh(B, 0)];
+        assert_eq!(on_boot(&s, Booted::Layer(1), false), refresh);
 
         let counted = State {
             used_boots: 1,
@@ -346,12 +353,13 @@ mod tests {
         };
         assert_eq!(
             on_boot(&counted, Booted::Layer(1), false),
-            [Save(s.clone())]
+            [Refresh(A, 0), Refresh(B, 0), Save(s.clone())]
         );
         assert_eq!(
             on_boot(&s, Booted::Session(A), false),
             [
                 MarkUsed,
+                Refresh(B, 0),
                 Save(counted),
                 SetDefault(BootTarget::Layer(1)),
                 Reboot
