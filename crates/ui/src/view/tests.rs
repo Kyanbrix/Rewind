@@ -1,0 +1,477 @@
+use super::{password::Message, *};
+use crate::demo::{self, Demo};
+use egui::{Event as Input, Modifiers, RawInput};
+
+struct Window {
+    app: App,
+    context: egui::Context,
+    /// When the last frame wanted to be drawn again.
+    delay: Duration,
+    shapes: Vec<egui::epaint::ClippedShape>,
+}
+
+impl Window {
+    fn open(name: &str) -> Self {
+        let (demo, start) = demo::scene(name).unwrap();
+        Self::with(demo, start)
+    }
+
+    fn with(demo: Demo, start: Start) -> Self {
+        let access = demo.access();
+        let context = egui::Context::default();
+        look::style(&context);
+        let app = App::new(Arc::new(demo), Arc::new(|| {}), start, access);
+        let mut window = Self {
+            app,
+            context,
+            delay: Duration::ZERO,
+            shapes: Vec::new(),
+        };
+        window.until(|app| app.status.is_some() || app.running.is_some());
+        window.frame(vec![]);
+        window
+    }
+
+    fn frame(&mut self, events: Vec<Input>) {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(880.0, 580.0));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut output = self.context.run_ui(input, |ui| self.app.show(ui));
+        self.delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.shapes = output.shapes;
+        output.textures_delta.set.clear();
+        output.textures_delta.free.clear();
+    }
+
+    /// Whether the whole text is inside the visible part of the page.
+    fn shows(&self, text: &str) -> bool {
+        self.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(shown) => {
+                shown.galley.text().contains(text)
+                    && shape.clip_rect.contains_rect(shown.visual_bounding_rect())
+            }
+            _ => false,
+        })
+    }
+
+    fn until(&mut self, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !done(&self.app) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "nothing happened"
+            );
+            thread::sleep(Duration::from_millis(5));
+            self.frame(vec![]);
+        }
+    }
+
+    fn press(&mut self, key: Key) {
+        self.frame(vec![Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        self.frame(vec![]);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Input::Text(text.into())]);
+    }
+}
+
+fn long_ago() -> Instant {
+    Instant::now()
+        .checked_sub(SIGN_OUT_AFTER)
+        .expect("the PC has run for 5 minutes")
+}
+
+#[test]
+fn closing_is_refused_only_while_a_command_runs() {
+    assert!(Window::open("frozen").app.may_close());
+    assert!(!Window::open("running").app.may_close());
+}
+
+#[test]
+fn the_right_password_signs_in() {
+    let mut window = Window::open("signin-frozen");
+    window.type_text("123456");
+    window.press(Key::Enter);
+    window.until(|app| app.access.is_some());
+    assert!(window.app.typed.old.is_empty());
+}
+
+#[test]
+fn a_wrong_password_is_replaced_by_typing_again() {
+    let mut window = Window::open("signin-frozen");
+    window.type_text("12345");
+    window.press(Key::Enter);
+    window.until(|app| app.typed.message == Message::Wrong);
+    assert!(window.app.access.is_none());
+    window.frame(vec![]);
+    window.type_text("7");
+    assert_eq!(window.app.typed.old.as_str(), "7");
+    assert_eq!(window.app.typed.message, Message::None);
+}
+
+#[test]
+fn an_empty_password_is_not_a_try() {
+    let mut window = Window::open("signin-frozen");
+    window.press(Key::Enter);
+    assert_eq!(window.app.typed.message, Message::Empty);
+    assert!(!window.app.checking_password);
+}
+
+#[test]
+fn nothing_is_tried_during_the_wait() {
+    let mut window = Window::open("signin-wait");
+    window.until(|app| app.wait_until.is_some());
+    assert!(window.app.typed.old.is_empty());
+    window.frame(vec![]);
+    window.type_text("123456");
+    window.press(Key::Enter);
+    assert!(!window.app.checking_password);
+    window.app.wait_until = Some(Instant::now());
+    window.frame(vec![]);
+    assert_eq!(window.app.typed.message, Message::WaitIsOver);
+    window.frame(vec![]);
+    window.type_text("123456");
+    window.press(Key::Enter);
+    window.until(|app| app.access.is_some());
+}
+
+#[test]
+fn no_page_opens_without_signing_in() {
+    for start in [
+        Start::More,
+        Start::Confirm(Action::Thaw),
+        Start::Confirm(Action::Setup),
+        Start::Password(PasswordPage::Change),
+        Start::Places,
+        Start::ThawFirst,
+        Start::Administrator,
+        Start::Password(PasswordPage::Reset),
+    ] {
+        let (demo, _) = demo::scene("signin-frozen").unwrap();
+        assert_eq!(Window::with(demo, start).app.page, Page::Home);
+    }
+}
+
+#[test]
+fn commands_do_not_run_without_signing_in() {
+    let mut window = Window::open("signin-frozen");
+    window.app.run(Action::Thaw);
+    assert!(window.app.running.is_none());
+}
+
+#[test]
+fn five_minutes_without_use_sign_out_and_cancel_the_question() {
+    let mut window = Window::open("confirm-freeze");
+    window.frame(vec![]);
+    assert_eq!(window.app.page, Page::Confirm(Action::Freeze));
+    window.app.last_use = long_ago() + Duration::from_secs(2);
+    window.frame(vec![Input::PointerMoved(pos2(5.0, 5.0))]);
+    assert!(
+        window.app.last_use.elapsed() < Duration::from_secs(1),
+        "moving the mouse is use"
+    );
+    assert!(window.app.access.is_some());
+    window.app.last_use = long_ago();
+    window.frame(vec![Input::PointerMoved(pos2(9.0, 5.0))]);
+    assert!(window.app.access.is_none());
+    assert_eq!(window.app.page, Page::Home);
+    assert!(window.app.was_signed_out);
+}
+
+#[test]
+fn nobody_is_signed_out_while_a_command_runs() {
+    let mut window = Window::open("running-thaw");
+    window.app.last_use = long_ago();
+    window.frame(vec![]);
+    assert!(window.app.access.is_some());
+}
+
+#[test]
+fn a_forgotten_new_password_does_not_stay_in_memory() {
+    let mut window = Window::open("setup-password");
+    window.type_text("123456");
+    assert_eq!(window.app.typed.new.as_str(), "123456");
+    window.app.last_use = long_ago();
+    window.frame(vec![]);
+    assert!(window.app.typed.new.is_empty());
+    assert!(!window.app.was_signed_out);
+}
+
+#[test]
+fn setup_needs_the_same_new_password_twice() {
+    let mut window = Window::open("setup-password");
+    window.type_text("123456");
+    window.press(Key::Enter);
+    window.type_text("12345");
+    window.press(Key::Enter);
+    assert_eq!(window.app.page, Page::Password(PasswordPage::Create));
+    window.type_text("123456");
+    window.press(Key::Enter);
+    assert_eq!(window.app.page, Page::Confirm(Action::Setup));
+}
+
+#[test]
+fn a_question_starts_with_the_safe_answer() {
+    let mut window = Window::open("confirm-discard");
+    window.press(Key::Enter);
+    assert_eq!(window.app.page, Page::Home);
+    assert!(window.app.running.is_none());
+}
+
+#[test]
+fn a_late_answer_does_not_hide_a_newer_state() {
+    let mut window = Window::open("thawed");
+    let number = window.app.check_number;
+    window.app.checking_since = Some(Instant::now());
+    window.app.check_anew();
+    let failed = Err(Failure {
+        message: "old".into(),
+        detail: None,
+    });
+    window
+        .app
+        .sender
+        .send(Event::Status(number, failed))
+        .unwrap();
+    window.until(|app| app.status.is_some());
+    assert_eq!(window.app.state(), State::Thawed);
+}
+
+#[test]
+fn the_strip_shows_the_result_of_the_open_question() {
+    assert_eq!(
+        Window::open("confirm-thaw").app.next().unwrap().0,
+        State::Thawed
+    );
+    assert_eq!(
+        Window::open("confirm-freeze").app.next().unwrap().0,
+        State::Frozen
+    );
+    assert_eq!(Window::open("thawed").app.next().unwrap().0, State::Thawed);
+    assert_eq!(Window::open("getting-ready").app.next(), None);
+    assert_eq!(Window::open("missing").app.next(), None);
+}
+
+#[test]
+fn a_changed_password_is_used_from_then_on() {
+    let mut window = Window::open("change-password");
+    window.type_text("123456");
+    window.press(Key::Enter);
+    window.type_text("abcdef");
+    window.press(Key::Enter);
+    window.type_text("abcdef");
+    window.press(Key::Enter);
+    window.until(|app| app.page == Page::Home);
+    assert_eq!(window.app.access.as_ref().unwrap().as_str(), "abcdef");
+}
+
+#[test]
+fn the_cursor_is_in_the_field_when_the_window_comes_back() {
+    let mut window = Window::open("signin-frozen");
+    window.press(Key::Tab);
+    window.type_text("123");
+    assert!(
+        window.app.typed.old.is_empty(),
+        "the Show button has the focus"
+    );
+    window.frame(vec![Input::WindowFocused(true)]);
+    window.type_text("123");
+    assert_eq!(window.app.typed.old.as_str(), "123");
+}
+
+#[test]
+fn an_untouched_window_does_not_redraw() {
+    // "checking" never gets an answer, and counts the seconds.
+    for name in demo::STATES.iter().filter(|name| **name != "checking") {
+        let mut window = Window::open(name);
+        window.until(|app| app.checking_since.is_none());
+        window.until(|app| !app.checking_password);
+        for _ in 0..5 {
+            window.frame(vec![]);
+        }
+        let app = &window.app;
+        // These show time going by, or look again soon because the state is about to change.
+        let least = match app.state() {
+            _ if app.running.is_some() => Duration::from_millis(200),
+            _ if app.wait_until.is_some() => Duration::from_millis(1),
+            State::GettingReady => Duration::from_secs(3),
+            State::Saving | State::Problem => Duration::from_secs(7),
+            _ => Duration::from_secs(25),
+        };
+        assert!(
+            window.delay >= least,
+            "{name} draws again after {:?}",
+            window.delay
+        );
+    }
+}
+
+#[test]
+fn a_forgotten_password_restarts_to_the_original_windows_after_a_question() {
+    let mut window = Window::open("forgot");
+    window.press(Key::Tab);
+    window.press(Key::Enter);
+    assert_eq!(window.app.page, Page::Confirm(Action::Rescue));
+    assert_eq!(window.app.next().unwrap().0, State::Original);
+    window.press(Key::Enter);
+    assert_eq!(window.app.page, Page::Forgot, "Cancel comes first");
+
+    window.app.open(Page::Confirm(Action::Rescue));
+    window.frame(vec![]);
+    window.press(Key::Tab);
+    window.press(Key::Enter);
+    window.until(|app| app.restarting.is_some());
+    assert!(window.app.access.is_none());
+
+    let mut window = Window::open("forgot-refused");
+    window.until(|app| app.running.is_none());
+    assert_eq!(window.app.page, Page::Forgot);
+    assert!(window.app.notice.is_none() && window.app.restarting.is_none());
+
+    let mut window = Window::open("forgot-error");
+    window.until(|app| app.notice.is_some() && app.status.is_some());
+    assert_eq!(window.app.page, Page::Forgot);
+}
+
+#[test]
+fn a_drive_is_changed_after_a_question_and_the_page_stays() {
+    let mut window = Window::open("places-thawed");
+    window.app.open(Page::Confirm(Action::Place(PlaceJob::Set(
+        PlaceId::Drive('D'),
+        DriveMode::Frozen,
+    ))));
+    window.frame(vec![]);
+    window.press(Key::Tab);
+    window.press(Key::Enter);
+    window.until(|app| app.running.is_none() && app.checking_since.is_none());
+    assert_eq!(window.app.page, Page::Places);
+    let drive = &window.app.known().unwrap().drives[0];
+    assert_eq!(drive.next_mode, DriveMode::Frozen);
+    assert!(drive.note.is_some());
+    assert!(window.app.notice.is_none(), "the work is not done yet");
+}
+
+#[test]
+fn a_refusal_is_shown_at_the_drive_or_folder_and_not_as_a_general_error() {
+    for (name, about) in [
+        ("places-drive-refused", About::Place(PlaceId::Drive('D'))),
+        ("places-folder-refused", About::Path(r"C:\Windows".into())),
+    ] {
+        let mut window = Window::open(name);
+        window.until(|app| app.running.is_none());
+        assert_eq!(window.app.page, Page::Places);
+        assert_eq!(window.app.refused.as_ref().unwrap().0, about);
+        assert!(window.app.notice.is_none());
+        window.until(|app| app.checking_since.is_none());
+        for _ in 0..60 {
+            window.frame(vec![]);
+        }
+        assert!(window.shows("Close this message"), "{name}: out of sight");
+    }
+}
+
+#[test]
+fn a_picked_folder_leads_to_a_question() {
+    let mut window = Window::open("places-thawed");
+    window.app.pick_folder();
+    window.until(|app| !app.picking);
+    let question = Page::Confirm(Action::Place(PlaceJob::Add(DriveMode::AlwaysThawed)));
+    assert_eq!(window.app.page, question);
+    window.app.close_page();
+    window.app.picked(Some(r"D:\".into()));
+    assert_eq!(window.app.page, Page::Places);
+    assert!(window.app.refused.is_some());
+}
+
+#[test]
+fn an_administrator_window_replaces_this_one_only_if_the_user_agrees() {
+    let mut window = Window::open("administrator");
+    window.app.open_as_administrator(None);
+    window.until(|app| !app.opening);
+    assert!(window.app.is_replaced);
+
+    let mut window = Window::open("administrator-refused");
+    window.app.open_as_administrator(None);
+    window.until(|app| !app.opening);
+    assert!(!window.app.is_replaced);
+    assert!(window.app.refused.is_none() && window.app.notice.is_none());
+}
+
+#[test]
+fn a_folder_is_chosen_before_windows_asks_for_an_administrator() {
+    let mut window = Window::open("administrator");
+    window.app.open(Page::Places);
+    window.app.picked(Some(r"D:\".into()));
+    assert_eq!(
+        window.app.page,
+        Page::Places,
+        "refused without the question"
+    );
+    window.app.picked(Some(r"D:\School".into()));
+    assert_eq!(window.app.page, Page::Administrator);
+
+    // The new window asks for the password, and then about the folder.
+    let mut window = Window::open("signin-thawed");
+    window.app.folder_to_add = Some(r"D:\School".into());
+    window.frame(vec![]);
+    assert_eq!(window.app.page, Page::Home);
+    window.type_text("123456");
+    window.press(Key::Enter);
+    window.until(|app| app.access.is_some());
+    let question = Page::Confirm(Action::Place(PlaceJob::Add(DriveMode::Frozen)));
+    assert_eq!(window.app.page, question);
+    assert_eq!(window.app.setup.added, r"D:\School");
+}
+
+#[test]
+fn a_frozen_pc_must_be_thawed_before_a_folder_is_chosen() {
+    let mut window = Window::open("places");
+    window.app.picked(Some(r"D:\School".into()));
+    assert_eq!(window.app.page, Page::ThawFirst);
+}
+
+#[test]
+fn a_new_drive_setting_is_sent_with_setup_and_folders_follow_it() {
+    let (demo, _) = demo::scene("setup-folders").unwrap();
+    let drives = demo.status().unwrap().drives;
+    let mut setup = SetupForm::demo();
+    assert_eq!(setup.choices().freeze_folders, [r"D:\School computers"]);
+    setup.set_drive('D', DriveMode::Frozen, &drives);
+    let choices = setup.choices();
+    assert_eq!(choices.freeze_drives, ['D']);
+    assert!(choices.freeze_folders.is_empty());
+    assert_eq!(choices.keep_outside.len(), 1);
+    setup.set_drive('D', DriveMode::AlwaysThawed, &drives);
+    assert_eq!(setup.choices().freeze_folders, [r"D:\School computers"]);
+}
+
+#[test]
+fn an_old_copy_can_be_deleted_only_when_nothing_needs_it() {
+    let mut window = Window::open("confirm-old-copy");
+    window.press(Key::Tab);
+    window.press(Key::Enter);
+    window.until(|app| app.running.is_none() && app.checking_since.is_none());
+    assert_eq!(window.app.page, Page::Places);
+    let left = &window.app.known().unwrap().old_copies;
+    assert!(left.len() == 1 && left[0].needed);
+
+    // Back, Change, Add a folder, and nothing for the copy that is still needed.
+    let focus = |window: &Window| window.context.memory(|memory| memory.focused());
+    let mut places = std::collections::HashSet::new();
+    for _ in 0..12 {
+        window.press(Key::Tab);
+        places.extend(focus(&window));
+    }
+    assert_eq!(places.len(), 4, "with Sign out of Rewind");
+}

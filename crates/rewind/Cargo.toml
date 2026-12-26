@@ -1,0 +1,32 @@
+[package]
+name = "rewind"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rewind-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+argon2 = { version = "0.6", features = ["zeroize"] }
+blake2 = "0.11.0"
+clap = { version = "4", features = ["derive"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+rpassword = "7"
+windows-service = "0.8"
+winreg = "0.56"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Vhd",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
