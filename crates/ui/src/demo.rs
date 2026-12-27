@@ -2,7 +2,8 @@
 //! The owner password of all of them is 123456.
 
 use crate::{
-    model::{Action, Failure},
+    accounts::{Accounts, Administrator},
+    model::{self, Action, Failure},
     places::{PlaceId, PlaceJob},
     runner::Backend,
     secret::Secret,
@@ -15,6 +16,10 @@ use rewind_core::{
 use std::{sync::Mutex, thread, time::Duration};
 
 const PASSWORD: &str = "123456";
+/// What `rewind.exe` says when a restart can fail.
+const FULL: &str = "The disk is too full. After a restart Windows may not start. Make room before \
+                    you restart this PC. Delete or move at least 24 GB of files from it, such as \
+                    games in a folder that is never wiped.";
 const GAMES: &str = r"C:\Program Files (x86)\Steam\steamapps\common";
 
 pub const STATES: &[&str] = &[
@@ -25,6 +30,12 @@ pub const STATES: &[&str] = &[
     "frozen-warning",
     "problem-full",
     "setup-too-big",
+    "setup-stopped",
+    "setup-stopped-early",
+    "setup-stopped-late",
+    "unfinished",
+    "unfinished-password",
+    "error-stopped",
     "problem-warning",
     "thawed",
     "thawed-note",
@@ -36,6 +47,16 @@ pub const STATES: &[&str] = &[
     "unprotected-home",
     "unprotected-unknown",
     "unprotected-restart",
+    "unprotected-full",
+    "unprotected-full-home",
+    "unprotected-damaged",
+    "unprotected-damaged-home",
+    "original-full",
+    "confirm-discard-damaged",
+    "freeze-damaged",
+    "thawed-no-room",
+    "frozen-not-clean",
+    "thawed-not-locked",
     "problem",
     "problem-thawed",
     "getting-ready",
@@ -52,8 +73,14 @@ pub const STATES: &[&str] = &[
     "forgot-confirm",
     "forgot-refused",
     "forgot-error",
+    "forgot-menu",
+    "forgot-menu-thawed",
+    "forgot-menu-confirm",
+    "forgot-menu-update",
+    "forgot-menu-open",
     "no-password",
     "no-password-original",
+    "no-password-menu",
     "change-password",
     "new-password",
     "running",
@@ -75,6 +102,20 @@ pub const STATES: &[&str] = &[
     "confirm-original",
     "confirm-repair",
     "confirm-remove",
+    "setup-original",
+    "setup-original-same",
+    "setup-signin",
+    "setup-signin-two",
+    "setup-signin-wrong",
+    "setup-signin-locked",
+    "setup-original-refused",
+    "setup-pin",
+    "setup-pin-microsoft",
+    "setup-no-administrator",
+    "setup-confirm-accounts",
+    "remove-password",
+    "remove-password-wrong",
+    "confirm-remove-keeps",
     "setup-no-drives",
     "setup-three-drives",
     "setup-folders",
@@ -117,11 +158,23 @@ enum Behaviour {
     DriveFails,
     RestartFirst,
     SetupFails,
+    /// `rewind.exe` ends without an answer, before it changed anything.
+    Stops,
+    StopsHalfway,
+    /// Freezing checks the changes first.
+    FindsDamage,
+    /// Everything is there already except what Windows starts.
+    StopsLate,
+    /// Removing an unfinished setup needs the owner password.
+    AsksPassword,
     /// The question of Windows for an administrator.
     Refused,
+    /// `rewind.exe` refuses one of the passwords for the original Windows with these words.
+    Refuses(&'static str),
 }
 
 pub struct Demo {
+    accounts: Option<Accounts>,
     status: Mutex<Status>,
     behaviour: Behaviour,
     signed_in: bool,
@@ -138,18 +191,65 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
     const D: PlaceId = PlaceId::Drive('D');
     let ask = |job| Start::Confirm(Action::Place(job));
     let (protection, behaviour, start) = match name {
-        "not-installed" => (NotInstalled, Normal, Start::Home),
+        "not-installed" | "setup-no-administrator" => (NotInstalled, Normal, Start::Home),
+        "setup-original" | "setup-original-same" => (
+            NotInstalled,
+            Normal,
+            Start::Password(PasswordPage::Original),
+        ),
+        "setup-signin" | "setup-signin-two" => {
+            (NotInstalled, Normal, Start::Password(PasswordPage::SignIn))
+        }
+        "setup-pin" | "setup-pin-microsoft" => {
+            (NotInstalled, Normal, Start::Password(PasswordPage::Pin))
+        }
+        "setup-signin-wrong" => (
+            NotInstalled,
+            Refuses("The Windows password of \"Owner\" is wrong. Nothing was changed."),
+            Start::Run(Action::Setup),
+        ),
+        "setup-signin-locked" => (
+            NotInstalled,
+            Refuses(
+                "Windows does not allow \"Owner\" to sign in. The account is locked. Wait 10 \
+                 minutes, then try again. Nothing was changed.",
+            ),
+            Start::Run(Action::Setup),
+        ),
+        "setup-original-refused" => (
+            NotInstalled,
+            Refuses(
+                "The new password for the original Windows was not accepted. This Windows wants at \
+                 least 8 characters. Nothing was changed.",
+            ),
+            Start::Run(Action::Setup),
+        ),
+        "setup-confirm-accounts" => (NotInstalled, Normal, Start::Confirm(Action::Setup)),
+        "remove-password" => (Original, Normal, Start::Password(PasswordPage::Remove)),
+        "remove-password-wrong" => (
+            Original,
+            Refuses("The password for the original Windows is wrong. Nothing was changed."),
+            Start::Run(Action::Remove),
+        ),
+        "confirm-remove-keeps" => (Original, Normal, Start::Confirm(Action::Remove)),
         "setup-password" => (NotInstalled, Normal, Start::Password(PasswordPage::Create)),
         "frozen" | "frozen-first" | "frozen-warning" | "signin-frozen" | "signin-caps"
-        | "no-password" => (Frozen, Normal, Start::Home),
+        | "no-password" | "no-password-menu" => (Frozen, Normal, Start::Home),
         "thawed" | "thawed-note" | "signin-thawed" => (Thawed, Normal, Start::Home),
         "finishing" => (Finishing, Normal, Start::Home),
-        "original" | "original-thawed" | "signin-original" | "no-password-original" => {
-            (Original, Normal, Start::Home)
-        }
-        "unprotected" | "unprotected-signin" | "unprotected-home" | "unprotected-unknown" => {
-            (Problem, Normal, Start::Home)
-        }
+        "original"
+        | "original-thawed"
+        | "original-full"
+        | "signin-original"
+        | "no-password-original" => (Original, Normal, Start::Home),
+        "unprotected"
+        | "unprotected-signin"
+        | "unprotected-home"
+        | "unprotected-unknown"
+        | "unprotected-full"
+        | "unprotected-full-home"
+        | "unprotected-damaged"
+        | "unprotected-damaged-home" => (Problem, Normal, Start::Home),
         "unprotected-restart" => (Problem, Normal, Start::Confirm(Action::Restart)),
         "problem" | "problem-warning" | "problem-full" | "problem-thawed" | "getting-ready" => {
             (Problem, Normal, Start::Home)
@@ -159,13 +259,37 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
         "signin-wrong" => (Frozen, Normal, Start::SignIn("654321")),
         "signin-wait" => (Frozen, TooManyTries, Start::SignIn("654321")),
         "signed-out" => (Thawed, Normal, Start::SignedOut),
-        "forgot" => (Frozen, Normal, Start::Forgot),
+        "forgot" | "forgot-menu" => (Frozen, Normal, Start::Forgot),
+        "forgot-menu-thawed" => (Thawed, Normal, Start::Forgot),
+        "forgot-menu-confirm" => (Frozen, Normal, Start::Confirm(Action::Menu)),
+        "forgot-menu-update" => (
+            Frozen,
+            Refuses(
+                "Something else is waiting for the next start, such as an update of Windows. \
+                 Restart this PC first, then try again.",
+            ),
+            Start::Run(Action::Menu),
+        ),
+        "forgot-menu-open" => (
+            Frozen,
+            Refuses(
+                "Everybody could use the original Windows, so the menu is not shown. These \
+                 accounts have no password: Shop.",
+            ),
+            Start::Run(Action::Menu),
+        ),
         "forgot-confirm" => (Frozen, Normal, Start::Confirm(Action::Rescue)),
         "forgot-refused" => (Frozen, Refused, Start::Run(Action::Rescue)),
         "forgot-error" => (Frozen, ActionFails, Start::Run(Action::Rescue)),
         "change-password" => (Frozen, Normal, Start::Password(PasswordPage::Change)),
         "new-password" => (Original, Normal, Start::Password(PasswordPage::Reset)),
         "setup-too-big" => (NotInstalled, SetupFails, Start::Run(Action::Setup)),
+        "setup-stopped" => (NotInstalled, StopsHalfway, Start::Run(Action::Setup)),
+        "setup-stopped-early" => (NotInstalled, Stops, Start::Run(Action::Setup)),
+        "setup-stopped-late" => (NotInstalled, StopsLate, Start::Run(Action::Setup)),
+        "unfinished" => (Problem, Normal, Start::Home),
+        "unfinished-password" => (Problem, AsksPassword, Start::AsksPassword),
+        "error-stopped" => (Thawed, Stops, Start::Run(Action::Freeze)),
         "running" => (NotInstalled, ActionHangs, Start::Run(Action::Setup)),
         "running-thaw" => (Frozen, ActionHangs, Start::Run(Action::Thaw)),
         "error" => (Thawed, ActionFails, Start::Run(Action::Freeze)),
@@ -180,6 +304,11 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
         "confirm-thaw" => (Frozen, Normal, Start::Confirm(Action::Thaw)),
         "confirm-freeze" => (Thawed, Normal, Start::Confirm(Action::Freeze)),
         "confirm-discard" => (Thawed, Normal, Start::Confirm(Action::Discard)),
+        "frozen-not-clean" => (Problem, Normal, Start::Home),
+        "thawed-no-room" => (Problem, Normal, Start::Home),
+        "thawed-not-locked" => (Thawed, Normal, Start::Home),
+        "freeze-damaged" => (Thawed, FindsDamage, Start::Run(Action::Freeze)),
+        "confirm-discard-damaged" => (Problem, Normal, Start::Confirm(Action::Discard)),
         "confirm-rollback" => (Frozen, Normal, Start::Confirm(Action::RollBack)),
         "confirm-restart" => (Problem, Normal, Start::Confirm(Action::Restart)),
         "confirm-original" => (Frozen, Normal, Start::Confirm(Action::Original)),
@@ -236,9 +365,13 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
         "confirm-remove-folder" => (Thawed, Normal, ask(PlaceJob::Forget(1))),
         _ => return None,
     };
-    let mut status = status(protection);
+    let mut status = if name.starts_with("unfinished") {
+        unfinished()
+    } else {
+        status(protection)
+    };
     let installed = protection != NotInstalled;
-    if name.starts_with("unprotected") {
+    if name.starts_with("unprotected") || name == "confirm-discard-damaged" {
         status.booted = Booted::Original;
         let reason = "Rewind did not start, so this PC runs the original Windows and is not \
                       protected. Do not let customers use it. Restart the PC. If this comes back, \
@@ -263,15 +396,62 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
                     .into(),
             );
         }
+        "remove-password" | "remove-password-wrong" | "confirm-remove-keeps" => {
+            status.original_password_set = true;
+        }
+        name if name.starts_with("forgot-menu") => status.start_menu = true,
         "setup-too-big" => status.free_gb = 117,
         "frozen-first" => (status.can_roll_back, status.layer_count) = (false, 1),
         "original-thawed" => next_is_thawed(&mut status),
+        "frozen-not-clean" => {
+            status.problem = Some(
+                "The next restart may not be clean. The changes could not be locked in, and there \
+                 is no room to go back to them. 53 GB of free space is needed on the real disk, \
+                 and there are 9 GB. Delete or move at least 44 GB of files from it, such as games \
+                 in a folder that is never wiped. Then restart this PC. Why the freeze \
+                 failed: Windows did not find the disk with these changes healthy."
+                    .into(),
+            );
+        }
+        "thawed-no-room" => {
+            next_is_thawed(&mut status);
+            status.booted = Booted::Layer(3);
+            status.problem = Some(
+                "The space for the thawed changes is not reserved. There is no room for it on the \
+                 real disk. Delete the changes, make room, and thaw again."
+                    .into(),
+            );
+        }
+        "thawed-not-locked" => {
+            status.warning = Some(
+                "\"Freeze PC\" did not work, so this PC is THAWED again. Your changes are still \
+                 there. The disk is full. After that is solved, freeze this PC again. Or delete \
+                 the changes to go back to the last frozen state."
+                    .into(),
+            );
+        }
+        "original-full" => {
+            next_is_thawed(&mut status);
+            status.warning = Some(FULL.into());
+        }
+        _ if name.starts_with("unprotected-full") || name.contains("d-damaged") => {
+            next_is_thawed(&mut status);
+            let damaged = if name.contains("-damaged") {
+                "The changes since the last thaw are damaged. The disk was full, so Windows could \
+                 not save everything. "
+            } else {
+                ""
+            };
+            let before = status.problem.take().unwrap_or_default();
+            status.problem = Some(format!("{before} {damaged}{FULL}"));
+        }
         "problem-thawed" => {
             next_is_thawed(&mut status);
             status.problem =
                 Some("Changes are not kept yet. Restart the PC to finish thawing.".into());
         }
         "no-password" | "no-password-original" => status.password_set = false,
+        "no-password-menu" => (status.password_set, status.start_menu) = (false, true),
         "setup-no-drives" | "places-no-drives" => status.drives.clear(),
         "setup-three-drives" | "places-three-drives" => {
             status.drives.push(Drive {
@@ -377,11 +557,13 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
     let signed_out = name.starts_with("signin")
         || name.starts_with("no-password")
         || name.starts_with("forgot")
-        || (name.starts_with("unprotected") && name != "unprotected-home")
-        || matches!(name, "signed-out" | "new-password");
+        || (name.starts_with("unprotected") && !name.ends_with("-home"))
+        || matches!(name, "signed-out" | "new-password")
+        || name.starts_with("unfinished");
     let seconds = if name == "getting-ready" { 20 } else { 3600 };
     Some((
         Demo {
+            accounts: accounts(name),
             status: Mutex::new(status),
             behaviour,
             signed_in: protection != NotInstalled && !signed_out,
@@ -396,11 +578,49 @@ pub fn scene(name: &str) -> Option<(Demo, Start)> {
                     | "unprotected"
                     | "unprotected-unknown"
                     | "unprotected-restart"
+                    | "unprotected-full"
+                    | "unprotected-damaged"
             ),
             folder: GAMES,
         },
         start,
     ))
+}
+
+/// Only for the states that show it. The others are PCs with an older `rewind.exe`.
+fn accounts(name: &str) -> Option<Accounts> {
+    let administrator = |name: &str, microsoft| Administrator {
+        name: name.into(),
+        microsoft,
+    };
+    let owner = administrator("Owner", name == "setup-pin-microsoft");
+    let shows_it = name.starts_with("setup-original")
+        || name.starts_with("setup-signin")
+        || name.starts_with("setup-pin")
+        || name == "setup-confirm-accounts";
+    match name {
+        "setup-no-administrator" => Some(Accounts {
+            problem: Some(
+                "This Windows has no account that can sign in as an administrator. Make one in \
+                 Settings > Accounts, with a password that you know."
+                    .into(),
+            ),
+            ..Default::default()
+        }),
+        "setup-signin-two" => Some(Accounts {
+            open: vec!["Shop".into()],
+            ask_new: true,
+            ask_current: vec![owner, administrator("Maria", true)],
+            ..Default::default()
+        }),
+        _ => shows_it.then(|| Accounts {
+            open: vec!["Shop".into()],
+            signs_in: Some("Shop".into()),
+            ask_new: true,
+            ask_current: vec![owner],
+            problem: None,
+        }),
+    }
 }
 
 fn next_is_thawed(status: &mut Status) {
@@ -445,9 +665,22 @@ fn status(protection: Protection) -> Status {
         secure_boot: Some(true),
         free_gb: 212,
         password_set: installed,
+        original_password_set: false,
+        start_menu: false,
         drives: vec![drive('D', "Games", 465, 120)],
         folders: vec![],
         old_copies: vec![],
+    }
+}
+
+/// What `rewind.exe` says after a setup that crashed.
+fn unfinished() -> Status {
+    let reason = "The setup of Rewind did not finish. Run uninstall, then setup again.";
+    Status {
+        protection: Protection::Problem,
+        problem: Some(reason.into()),
+        drives: vec![],
+        ..status(Protection::NotInstalled)
     }
 }
 
@@ -470,6 +703,7 @@ fn failure(message: &str) -> Failure {
     Failure {
         message: message.into(),
         detail: None,
+        ..Default::default()
     }
 }
 
@@ -487,6 +721,11 @@ impl Demo {
     fn check_password(&self, passwords: &[Secret]) -> Result<(), Failure> {
         if passwords.first().is_some_and(|p| p.as_str() == PASSWORD) {
             Ok(())
+        } else if passwords.first().is_none_or(Secret::is_empty) {
+            Err(Failure {
+                asks_password: true,
+                ..failure("No password was given.")
+            })
         } else if self.behaviour == Behaviour::TooManyTries {
             Err(failure("Wrong password. Wait 30 seconds, then try again."))
         } else {
@@ -591,9 +830,14 @@ impl Backend for Demo {
                           and try again."
                     .into(),
                 detail: Some("C:\\Rewind\\rewind.exe\nThe system cannot find the file.".into()),
+                ..Default::default()
             }),
             _ => Ok(self.status.lock().unwrap().clone()),
         }
+    }
+
+    fn accounts(&self) -> Result<Option<Accounts>, Failure> {
+        Ok(self.accounts.clone())
     }
 
     fn run(
@@ -605,13 +849,18 @@ impl Backend for Demo {
         if args[0] == "password" {
             return self.password_command(&args[1], passwords);
         }
-        if args[0] != "setup" {
+        let is_unfinished = model::is_unfinished(&self.status.lock().unwrap());
+        let is_free = is_unfinished && self.behaviour != Behaviour::AsksPassword;
+        if !matches!(args[0].as_str(), "setup" | "menu") && !is_free {
             self.check_password(passwords)?;
         }
         progress("Checking this PC".into());
         thread::sleep(Duration::from_millis(50));
         if args[0] == "setup" {
             progress("Copying Windows: 34 %".into());
+        }
+        if let Behaviour::Refuses(words) = self.behaviour {
+            return Err(failure(words));
         }
         if self.behaviour == Behaviour::ActionHangs {
             hang();
@@ -621,6 +870,31 @@ impl Backend for Demo {
                 "124 GB of free space is needed for a 64 GB disk. There are 117 GB. A smaller \
                  disk fits: --size-gb 57.",
             ));
+        }
+        let left_behind = match self.behaviour {
+            _ if args[0] == "uninstall" => None,
+            Behaviour::Stops => Some(None),
+            Behaviour::StopsHalfway => Some(Some(unfinished())),
+            Behaviour::StopsLate => Some(Some(status(Protection::Original))),
+            _ => None,
+        };
+        if let Some(left_behind) = left_behind {
+            if let Some(status) = left_behind {
+                *self.status.lock().unwrap() = status;
+            }
+            return Err(Failure {
+                message: model::STOPPED.into(),
+                detail: Some("exit code: 0xc0000005".into()),
+                ..Default::default()
+            });
+        }
+        if self.behaviour == Behaviour::FindsDamage {
+            let words = "The changes since the last thaw are damaged. Delete them, or freeze \
+                         again to check them once more.";
+            let mut status = self.status.lock().unwrap();
+            status.protection = Protection::Problem;
+            status.problem = Some(words.into());
+            return Err(failure(words));
         }
         if self.behaviour == Behaviour::RestartFirst {
             return Err(failure(
@@ -633,6 +907,7 @@ impl Backend for Demo {
                           not need, then try again."
                     .into(),
                 detail: Some("CreateVirtualDisk: 0x80070070\nexit code: 1".into()),
+                ..Default::default()
             });
         }
         thread::sleep(Duration::from_millis(500));
@@ -673,7 +948,7 @@ impl Backend for Demo {
         Some(self.folder.into())
     }
 
-    fn restart(&self) -> Result<(), Failure> {
+    fn restart(&self, _: bool) -> Result<(), Failure> {
         Ok(())
     }
 

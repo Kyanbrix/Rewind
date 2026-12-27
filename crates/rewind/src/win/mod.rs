@@ -1,18 +1,25 @@
+pub mod accounts;
 mod disk;
 mod files;
+mod job;
 mod lock;
 mod log;
 mod owner;
+mod page_file;
 mod pipe;
 mod places;
 mod platform;
 mod registry;
+mod repair;
+mod security;
 pub mod service;
 mod setup;
+pub mod small;
 pub mod status;
 mod tree;
 mod uninstall;
 mod vhd;
+mod watch;
 pub mod work;
 
 use crate::bcd::{self, Bcd};
@@ -20,18 +27,20 @@ use crate::cli::{self, Command, DriveAction, PasswordAction};
 use crate::config::Config;
 use crate::names::{self, CONFIG, FOLDER};
 use crate::password::{self, Caller, Passwords};
+use crate::tool;
 use crate::wire::{self, Request};
 use anyhow::{Context, Result, anyhow, bail};
 use lock::{Lock, Signal};
-use owner::Source;
+pub use owner::Source;
 use platform::Win;
 use rewind_core::engine;
 use rewind_core::status::Outcome;
 use rewind_core::types::Booted;
+use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, process};
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE,
@@ -41,10 +50,7 @@ use windows::core::BOOL;
 
 const NEEDS_ADMIN: &str = "This needs administrator rights. Open the terminal with \"Run as administrator\" and try again.";
 
-pub fn run(command: &Command, restart: bool, password_stdin: bool) -> Result<Outcome> {
-    let source = Source {
-        stdin: password_stdin,
-    };
+pub fn run(command: &Command, restart: bool, source: Source) -> Result<Outcome> {
     cli::check_ready(command)?;
     if !is_admin() {
         return forward(command, restart, source);
@@ -54,20 +60,45 @@ pub fn run(command: &Command, restart: bool, password_stdin: bool) -> Result<Out
             size_gb,
             keep_outside,
             freeze_drive,
+            check_account,
             yes,
         } => {
             let _lock = Lock::take()?;
-            setup::run(*size_gb, keep_outside, freeze_drive, *yes, restart, source)
+            let wishes = setup::Wishes {
+                size_gb: *size_gb,
+                keep_outside,
+                freeze_drives: freeze_drive,
+                check_account: check_account.as_deref(),
+            };
+            setup::run(&wishes, *yes, restart, source)
         }
         Command::Uninstall { yes } => {
             let _lock = Lock::take()?;
             uninstall::run(*yes, source)
         }
+        Command::Restart => {
+            let _lock = Lock::take()?;
+            restart_into_rewind()
+        }
         // Asked before the lock, or a forgotten prompt would block the service.
+        Command::Original => {
+            let has_menu = {
+                let _lock = Lock::take()?;
+                Win::open()?.config.menu.is_some()
+            };
+            let passwords = source.ask(command, Caller::Admin, has_menu);
+            let passwords = passwords.with_context(|| {
+                format!(
+                    "This needs the owner password. If you forgot it, run \"rewind menu\", choose \"{}\" in the menu, and sign in with the password for the original Windows.",
+                    bcd::SHOWN_ORIGINAL
+                )
+            })?;
+            execute(command, restart, &passwords, Caller::Admin)
+        }
         _ => execute(
             command,
             restart,
-            &source.ask(command, Caller::Admin)?,
+            &source.ask(command, Caller::Admin, false)?,
             Caller::Admin,
         ),
     }
@@ -85,7 +116,7 @@ fn forward(command: &Command, restart: bool, source: Source) -> Result<Outcome> 
     pipe::ask(&Request {
         command: command.clone(),
         restart,
-        passwords: source.ask(command, Caller::Pipe)?,
+        passwords: source.ask(command, Caller::Pipe, false)?,
     })
 }
 
@@ -100,8 +131,11 @@ fn execute(
     let _lock = Lock::take()?;
     let mut win = Win::open()?;
     let result = change(&mut win, command, restart, passwords, caller);
+    note_open_accounts(&mut win);
     match &result {
         Ok(o) => log::write(&win.paths, &format!("{command:?}: {}", o.message)),
+        // Needs no password, so a customer could fill the log.
+        Err(_) if *command == Command::Menu => {}
         Err(e) => log::write(&win.paths, &format!("{command:?} failed: {e:#}")),
     }
     if matches!(command, Command::Drives(_))
@@ -113,6 +147,13 @@ fn execute(
     result
 }
 
+/// A command does not fail because of this.
+fn note_open_accounts(win: &mut Win) {
+    if let Err(e) = win.note_open_accounts() {
+        log::write(&win.paths, &format!("Could not check the accounts: {e:#}"));
+    }
+}
+
 fn change(
     win: &mut Win,
     command: &Command,
@@ -122,7 +163,7 @@ fn change(
 ) -> Result<Outcome> {
     cli::check_ready(command)?;
     let root = win.paths.root().to_path_buf();
-    if password::is_needed(command, caller) {
+    if password::is_needed(command, caller, win.config.menu.is_some()) {
         owner::unlock(&root, passwords, caller)?;
     }
     match command {
@@ -130,14 +171,20 @@ fn change(
             win.prepare_thaw()?;
             engine::thaw(win, restart)
         }
-        Command::Freeze => engine::freeze(win, restart),
-        Command::Discard => engine::discard(win, restart),
+        Command::Freeze => {
+            win.check_next_start()?;
+            win.check_before_freeze()?;
+            engine::freeze(win, restart)
+        }
+        Command::Discard => win.discard(restart),
         Command::Rollback => engine::rollback(win, restart),
         Command::Repair => {
             win.check_layers()?;
-            engine::repair(win, restart)
+            win.prepare_menu()?;
+            repair::run(win, restart)
         }
         Command::Original => win.start_original_once(restart),
+        Command::Menu => win.restart_into_menu(restart),
         Command::Password(PasswordAction::Check) => Ok(done("The password is right.")),
         Command::Password(PasswordAction::Change) => {
             owner::set_new(&root, passwords)?;
@@ -152,10 +199,37 @@ fn change(
             engine::set_drive(win, *drive, (*mode).into(), restart)
         }
         Command::Drives(DriveAction::Clean { drive }) => engine::clean_drive(win, *drive),
-        Command::Status | Command::Service | Command::Setup { .. } | Command::Uninstall { .. } => {
-            bail!("This command cannot run here.")
-        }
+        Command::Status
+        | Command::Accounts
+        | Command::Restart
+        | Command::Service
+        | Command::Setup { .. }
+        | Command::Uninstall { .. } => bail!("This command cannot run here."),
     }
+}
+
+/// A normal restart of the original Windows would show the menu.
+fn restart_into_rewind() -> Result<Outcome> {
+    let (root, booted) = locate()?;
+    if booted != Booted::Original {
+        bail!("This works only in the original Windows.");
+    }
+    if let Some(root) = root
+        && load_config(&root)?.menu.is_some()
+    {
+        // Also possible after a setup that did not finish.
+        if let Ok(mut win) = Win::open() {
+            note_open_accounts(&mut win);
+        }
+        let bcd = bcd();
+        bcd.start_once(&bcd.default()?.id)?;
+    }
+    platform::restart()?;
+    Ok(Outcome {
+        ok: true,
+        message: "The PC is restarting.".into(),
+        will_restart: true,
+    })
 }
 
 /// Seconds since 1970.
@@ -189,6 +263,12 @@ fn system_drive() -> String {
     std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
 }
 
+/// For progress. When the window that reads it is gone, the work must still go on: `println!` would
+/// panic.
+fn say(message: &str) {
+    let _ = writeln!(io::stdout(), "{message}");
+}
+
 /// Runs a program from System32 and returns what it printed.
 fn native(exe: &str, args: &[&str]) -> Result<String> {
     let mut command = system_command(exe);
@@ -206,9 +286,26 @@ fn system_command(exe: &str) -> process::Command {
     command
 }
 
-fn output_of(mut command: process::Command, shown: &str) -> Result<String> {
-    let out = command
-        .output()
+/// Shown like the other progress, and also in the log, where it stays if the next call does not return.
+fn step(message: &str) {
+    say(message);
+    log::note(message);
+}
+
+fn output_of(command: process::Command, shown: &str) -> Result<String> {
+    output_while(command, shown, Duration::from_secs(3 * 60), log::note)
+}
+
+fn output_while(
+    mut command: process::Command,
+    shown: &str,
+    pause: Duration,
+    waiting: fn(&str),
+) -> Result<String> {
+    /// Without any output or work. DISM alone is silent for 12 minutes on a fast disk.
+    const LIMIT: Duration = Duration::from_secs(30 * 60);
+    let waiting = |text: &str| waiting(&format!("Waiting for {shown}, {text}"));
+    let out = tool::output(&mut command, pause, LIMIT, job::work_of, waiting)
         .with_context(|| format!("Could not run {shown}"))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {
@@ -238,6 +335,14 @@ fn powershell(script: &str) -> Result<String> {
     Ok(native(r"WindowsPowerShell\v1.0\powershell.exe", &args)?
         .trim()
         .to_string())
+}
+
+/// For a PC that Rewind is set up on.
+fn bcd_of(config: &Config) -> Bcd<impl Fn(&[&str]) -> Result<String> + use<>> {
+    match config.menu {
+        Some(_) => bcd().with_menu(&config.original),
+        None => bcd(),
+    }
 }
 
 fn bcd() -> Bcd<impl Fn(&[&str]) -> Result<String>> {

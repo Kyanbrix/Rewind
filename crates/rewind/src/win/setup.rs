@@ -3,41 +3,61 @@
 
 use super::owner::{self, Source};
 use super::platform::Win;
+use super::registry::SignInScreen;
 use super::uninstall::{remove_snapshot, undo};
 use super::vhd::Attached;
 use super::{
-    bcd, disk, files, load_config, locate, log, native, now, output_of, places, powershell,
-    registry, save_config, system_command, system_drive,
+    accounts, bcd, disk, files, load_config, locate, log, native, now, output_of, page_file,
+    places, powershell, registry, save_config, say, system_command, system_drive, tree, vhd,
 };
+use crate::accounts::{self as account_rules, Changed};
 use crate::checks::{self, Facts};
-use crate::config::Config;
+use crate::cli::WAY_OUT;
+use crate::config::{Accounts, Config};
 use crate::names::{FOLDER, PROGRAMS};
-use crate::password::Record;
-use anyhow::{Context, Result, bail};
+use crate::page_file as page_file_rules;
+use crate::password::{Record, Secret};
+use anyhow::{Context, Result, anyhow, bail};
 use rewind_core::engine;
 use rewind_core::places::cannot_freeze_drive;
 use rewind_core::platform::Platform;
 use rewind_core::status::{DriveMode, Outcome};
 use rewind_core::store::Paths;
 use rewind_core::types::{BootTarget, Booted, Session, State};
+use std::ffi::OsString;
 use std::fs;
 use std::os::windows::fs::symlink_dir;
 use std::os::windows::process::CommandExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use windows::Win32::System::SystemInformation::{FIRMWARE_TYPE, FirmwareTypeUefi, GetFirmwareType};
 
 /// Names under HKLM for the registry of the copied Windows while it is changed.
 pub const HIVES: [&str; 3] = ["RewindSys", "RewindSoft", "RewindUser"];
 
-pub fn run(
-    size_gb: u32,
-    keep_outside: &[String],
-    freeze_drives: &[char],
-    yes: bool,
-    restart: bool,
-    source: Source,
-) -> Result<Outcome> {
+/// What the owner chose.
+pub struct Wishes<'a> {
+    pub size_gb: u32,
+    pub keep_outside: &'a [String],
+    pub freeze_drives: &'a [char],
+    pub check_account: Option<&'a str>,
+}
+
+/// What changes in the original Windows.
+struct Closing {
+    open: Vec<String>,
+    new: Option<Secret>,
+}
+
+pub fn run(wishes: &Wishes, yes: bool, restart: bool, source: Source) -> Result<Outcome> {
+    let Wishes {
+        size_gb,
+        keep_outside,
+        freeze_drives,
+        check_account,
+    } = *wishes;
     let (_, booted) = locate()?;
     if booted != Booted::Original {
         bail!("Rewind is already running on this PC.");
@@ -81,7 +101,9 @@ pub fn run(
         let reason = cannot_freeze_drive(&facts);
         blockers.extend(reason.map(|r| format!("{letter}: cannot be frozen: {r}")));
     }
-    if let Some(folder) = places::leftovers().first() {
+    let answer = accounts::read_all()?;
+    blockers.extend(answer.problem.clone());
+    if let Some(folder) = places::leftovers()?.first() {
         blockers.push(format!(
             "{} is left from an earlier Rewind and can hold files. Look at it and move it away first.",
             folder.display()
@@ -97,17 +119,35 @@ pub fn run(
         bail!("This PC is ready. Nothing was changed. Add --yes to start the setup.");
     }
 
-    let password = Record::new(&source.new_password()?)?;
+    let (password, given) = source.for_setup(&answer, check_account)?;
+    let record = Record::new(&password)?;
+    if WAY_OUT {
+        account_rules::check(&accounts::Local, &answer, &given, &password)?;
+    }
+    drop(password);
+    let closing = Closing {
+        open: answer.open,
+        new: given.new,
+    };
     let config = read_settings(size_gb, outside, &drive)?;
     let paths = Paths::new(root);
-    if let Err(e) = create_folder(&paths, &config, &password)
-        .and_then(|()| install(&paths, &drive, freeze_drives))
-    {
+    if let Err(e) = create_folder(&paths, &config, &record).and_then(|()| {
+        log::start(&paths);
+        stop_at_bugs(|| install(&paths, &drive, freeze_drives, &closing))
+    }) {
         log::write(&paths, &format!("Setup failed: {e:#}"));
-        println!("Setup failed. Putting everything back...");
+        say("Setup failed. Putting everything back...");
         let config = load_config(paths.root()).unwrap_or(config);
-        return Err(match undo(&paths, config) {
-            Ok(()) => e.context("Setup failed and everything was put back"),
+        let new = closing.new.as_ref().map(|new| new.as_str());
+        return Err(match undo(&paths, config, new) {
+            Ok(keep) if keep.is_empty() => {
+                e.context("Setup failed and everything was put back")
+            }
+            // The accounts must come last.
+            Ok(keep) => anyhow!(
+                "Setup failed and everything else was put back: {e:#}.{}",
+                account_rules::kept(&keep)
+            ),
             Err(undo) => e.context(format!(
                 "Setup failed, and putting everything back failed too ({undo:#}). Run \"uninstall --yes\". Setup failed because"
             )),
@@ -139,6 +179,14 @@ pub fn run(
     })
 }
 
+/// Not from `PEFirmwareType` in the registry, which an installed Windows does not have.
+fn is_uefi() -> Result<bool> {
+    let mut firmware = FIRMWARE_TYPE::default();
+    unsafe { GetFirmwareType(&mut firmware) }
+        .context("Could not find out whether this PC starts in UEFI mode")?;
+    Ok(firmware == FirmwareTypeUefi)
+}
+
 fn facts(drive: &str, size_gb: u32, outside: &[String]) -> Result<Facts> {
     let encryption = powershell(&format!(
         "$v = Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='{drive}'\"; \
@@ -160,12 +208,13 @@ fn facts(drive: &str, size_gb: u32, outside: &[String]) -> Result<Facts> {
         build: registry::build(),
         edition: registry::edition(),
         architecture: registry::architecture(),
-        uefi: registry::is_uefi(),
+        uefi: is_uefi()?,
         file_system: disk::file_system(drive)?,
         encryption: encryption.ok().and_then(|s| s.parse().ok()),
         free,
         data: (total - free).saturating_sub(folders + system),
         size_gb,
+        page_file: page_file::can_grow(Path::new(&format!(r"{drive}\")), Booted::Original)?,
     })
 }
 
@@ -201,6 +250,12 @@ fn read_settings(size_gb: u32, keep_outside: Vec<String>, drive: &str) -> Result
         password_set: false,
         original_asked: now()?,
         free_before_thaw: None,
+        setup_done: false,
+        sessions_grow: false,
+        damaged_layer: None,
+        accounts: None,
+        menu: None,
+        original_open: None,
     })
 }
 
@@ -241,25 +296,42 @@ fn create_folder(paths: &Paths, config: &Config, password: &Record) -> Result<()
     owner::set(root, password)
 }
 
-fn install(paths: &Paths, drive: &str, freeze_drives: &[char]) -> Result<()> {
+/// Everything must be put back after a panic too.
+fn stop_at_bugs(work: impl FnOnce() -> Result<()>) -> Result<()> {
+    panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let text = (panic.downcast_ref::<String>().map(String::as_str))
+            .or(panic.downcast_ref::<&str>().copied());
+        bail!("Stopped by a bug: {}", text.unwrap_or("no details"))
+    })
+}
+
+fn install(paths: &Paths, drive: &str, freeze_drives: &[char], closing: &Closing) -> Result<()> {
     let step = |message: &str| {
-        println!("{message}");
+        say(message);
         log::write(paths, message);
     };
+    // A crash in Windows' own code cannot be caught. The last line in the log then tells where.
+    let note = |message: &str| log::write(paths, message);
     let root = paths.root();
     let mut config = load_config(root)?;
+    note("Trying out virtual disks");
+    try_out(paths, drive).context("Virtual disks do not work on this PC")?;
+    note("Saving the boot settings");
     bcd().export(&root.join("bcd-backup").to_string_lossy())?;
     // Fast Startup leaves this volume half asleep, and writing to it from another Windows can corrupt it.
+    note("Turning off Fast Startup");
     native("powercfg.exe", &["/hibernate", "off"])?;
 
     step(
-        "Copying this Windows, part 1 of 2. Both parts together normally take about 30 minutes, longer with many files. Do not turn off the PC...",
+        "Copying this Windows, part 1 of 2. Both parts together normally take about 30 minutes, longer with many files or a hard disk. Nothing new may appear here for a long time, and that is normal. Do not switch off this PC...",
     );
     let image = capture(paths, &mut config, drive)?;
-    step("Copying this Windows, part 2 of 2. 10 minutes or more is normal...");
+    step(
+        "Copying this Windows, part 2 of 2. 10 minutes or more is normal, also without anything new here. Do not switch off this PC...",
+    );
     let base = paths.layer(0);
     let letter = disk::free_letter()?;
-    let attached = Attached::create(&base, root, config.size_gb, &letter)?;
+    let attached = Attached::create(&base, root, u64::from(config.size_gb) << 10, &letter)?;
     let target = format!(r"{letter}\");
     let (from, to) = (
         format!("/ImageFile:{}", image.display()),
@@ -268,17 +340,22 @@ fn install(paths: &Paths, drive: &str, freeze_drives: &[char]) -> Result<()> {
     native("dism.exe", &["/Apply-Image", &from, "/Index:1", &to])?;
     files::delete(&image)?;
     step("Preparing the copied Windows...");
-    prepare_copy(&letter, &config, drive, !freeze_drives.is_empty())?;
+    prepare_copy(&letter, &config, drive)?;
+    note("Closing the new disk");
     files::flush_volume(Path::new(&target))?;
     attached.close().context("Could not close the new disk")?;
+    note("Copying the programs");
     copy_programs(root)?;
 
     step("Creating the sessions...");
     let mut win = Win::for_setup(Paths::new(root), config);
+    note("Creating the template");
     win.create_template(0)?;
     for session in [Session::A, Session::B] {
+        note(&format!("Creating session {session:?}"));
         win.refresh_session(session, 0)?;
     }
+    note("Saving the state");
     win.save_state(&State::installed())?;
     for letter in freeze_drives {
         step(&format!(
@@ -297,11 +374,34 @@ fn install(paths: &Paths, drive: &str, freeze_drives: &[char]) -> Result<()> {
     // If Rewind's disks cannot start, Windows starts this one without a message.
     let tray = root.join(PROGRAMS[1]);
     if tray.exists() {
+        note("Registering the window");
         registry::start_tray(Some(&tray.to_string_lossy()))?;
     }
-    // A menu would let customers start the original Windows.
-    bcd().set_timeout(Some(0))?;
-    win.set_default(BootTarget::Session(Session::A))
+    if WAY_OUT {
+        step("Closing the original Windows for customers...");
+        let new = closing.new.as_ref().map(|new| new.as_str());
+        accounts::protect(
+            &closing.open,
+            new,
+            |changed: &[Changed], screen: &SignInScreen| {
+                win.config.accounts = Some(Accounts {
+                    changed: changed.to_vec(),
+                    screen: screen.clone(),
+                });
+                save_config(root, &win.config)
+            },
+        )?;
+        note("Changing the boot menu");
+        win.config.menu = Some(bcd().read_menu(&win.config.original)?);
+        save_config(root, &win.config)?;
+        win.prepare_menu()?;
+    } else {
+        // A menu would let customers start the original Windows.
+        bcd().set_timeout(Some(0))?;
+    }
+    note("Changing what starts next");
+    win.set_default(BootTarget::Session(Session::A))?;
+    win.note_setup_done()
 }
 
 /// Copies the running Windows into an image file, from a snapshot so open files are safe to read.
@@ -363,17 +463,12 @@ fn capture_from(device: &str, link: &Path, image: &Path, config: &Config) -> Res
     files::delete(&exclusions)
 }
 
-fn prepare_copy(letter: &str, config: &Config, drive: &str, freezes_drives: bool) -> Result<()> {
+fn prepare_copy(letter: &str, config: &Config, drive: &str) -> Result<()> {
     let hives = format!(r"{letter}\Windows\System32\config");
     let program = format!(r"{drive}\Program Files\Rewind\{}", PROGRAMS[0]);
     with_hive(HIVES[0], &format!(r"{hives}\SYSTEM"), |name| {
         let real = disk::free_letter()?;
-        // Not on a drive that will be frozen, and Windows could choose that one.
-        let page_file = if freezes_drives {
-            format!(r"{real}\pagefile.sys 0 0")
-        } else {
-            r"?:\pagefile.sys".into()
-        };
+        let page_file = page_file_rules::setting(&real, page_file::for_copy(drive)?);
         registry::prepare_system(name, &program, &real, &page_file)
     })?;
     with_hive(HIVES[1], &format!(r"{hives}\SOFTWARE"), |name| {
@@ -385,6 +480,12 @@ fn prepare_copy(letter: &str, config: &Config, drive: &str, freezes_drives: bool
     if !checks::is_windows_11(registry::build()) {
         show_tray_icon(letter);
     }
+
+    // DISM read the drive through a link, and gave its root the rights of that link: only for
+    // administrators. New folders and links in it take their rights from it.
+    let (original, copy) = (root_of(drive), root_of(letter));
+    tree::use_backup_rights()?;
+    tree::copy_root(&original, &copy)?;
 
     let programs = PathBuf::from(format!(r"{letter}\Program Files\Rewind"));
     fs::create_dir_all(&programs)?;
@@ -405,8 +506,87 @@ fn prepare_copy(letter: &str, config: &Config, drive: &str, freezes_drives: bool
             link.display()
         ));
         output_of(command, &format!("mklink for {folder}"))?;
+        // Without the right to list the link, the folder looks empty.
+        tree::copy_rights(&original.join(folder), &link)?;
     }
+
+    let lost = tree::differences(&original, &copy, &sample(&original, &config.keep_outside));
+    log::note(&match lost.len() {
+        0 => "The copy has the same rights, attributes and links as the original".into(),
+        n => format!("The copy is different in {n} places:"),
+    });
+    lost.iter().take(100).for_each(|line| log::note(line));
     Ok(())
+}
+
+fn root_of(drive: &str) -> PathBuf {
+    PathBuf::from(format!(r"{drive}\"))
+}
+
+/// What matters most for Windows and for the people who use it: everything in the root, and some
+/// folders and links that every program expects.
+fn sample(original: &Path, keep_outside: &[String]) -> Vec<PathBuf> {
+    const WINDOWS: [&str; 14] = [
+        r"Program Files\Common Files",
+        r"Program Files\WindowsApps",
+        r"Program Files (x86)\Common Files",
+        r"ProgramData\Application Data",
+        r"ProgramData\Microsoft",
+        r"ProgramData\Microsoft\Windows\Start Menu",
+        r"Windows\System32",
+        r"Windows\System32\config",
+        r"Windows\System32\Tasks",
+        r"Windows\SysWOW64",
+        r"Windows\Installer",
+        r"Windows\Temp",
+        r"Windows\WinSxS",
+        r"Windows\explorer.exe",
+    ];
+    const USER: [&str; 8] = [
+        "AppData",
+        r"AppData\Local",
+        r"AppData\Local\Application Data",
+        r"AppData\Local\Packages",
+        r"AppData\Local\Temp",
+        r"AppData\Roaming",
+        "Desktop",
+        "Local Settings",
+    ];
+    let names = |folder: &Path| {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|e| e.file_name()).collect::<Vec<_>>()
+    };
+    let is_copied = |name: &OsString| {
+        let left_out = checks::NOT_COPIED.iter().map(|path| &path[1..]);
+        !left_out
+            .chain(keep_outside.iter().map(String::as_str))
+            .any(|path| name.eq_ignore_ascii_case(path))
+    };
+    let mut out: Vec<PathBuf> = names(original)
+        .into_iter()
+        .filter(is_copied)
+        .map(PathBuf::from)
+        .collect();
+    out.extend(WINDOWS.map(PathBuf::from));
+    for name in names(&original.join("Users")) {
+        let user = Path::new("Users").join(name);
+        out.extend(USER.map(|folder| user.join(folder)));
+        out.push(user);
+    }
+    out
+}
+
+/// Does in seconds what would otherwise fail only after the long copy.
+fn try_out(paths: &Paths, drive: &str) -> Result<()> {
+    vhd::try_out(&paths.disks())?;
+    let (file, letter) = (paths.disks().join("test-root.vhdx"), disk::free_letter()?);
+    let disk = Attached::create(&file, paths.root(), 256, &letter)?;
+    let root = root_of(&letter);
+    tree::use_backup_rights()?;
+    tree::set_attributes(&root, 0)?;
+    tree::copy_root(&root_of(drive), &root)?;
+    disk.close()?;
+    files::delete(&file)
 }
 
 /// For every account and, through `Default`, for new ones. The original Windows is not changed,
@@ -430,15 +610,15 @@ fn show_tray_icon(letter: &str) {
             )
         {
             // Rewind works without it.
-            println!(
+            say(&format!(
                 "WARNING: the tray icon may be hidden for {}: {e:#}",
                 user.file_name().display()
-            );
+            ));
         }
     }
 }
 
-fn with_hive(name: &str, file: &str, change: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+pub fn with_hive(name: &str, file: &str, change: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     let key = format!(r"HKLM\{name}");
     native("reg.exe", &["load", &key, file])?;
     let changed = change(name).with_context(|| format!("Could not change {file}"));
@@ -462,4 +642,30 @@ fn copy_programs(to: &Path) -> Result<()> {
         files::copy_safely(&window, &to.join(PROGRAMS[1]))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bug_is_an_error_and_is_logged() {
+        let root = std::env::temp_dir().join(format!("rewind-bug-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        log::start(&Paths::new(&root));
+        let empty: &[u8] = &[];
+        let error = stop_at_bugs(|| {
+            let _ = empty[root.as_os_str().len()];
+            Ok(())
+        });
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("index out of bounds"), "{error}");
+        let log = fs::read_to_string(root.join("rewind.log")).unwrap();
+        assert!(
+            log.contains("setup.rs") && log.contains("index out of bounds"),
+            "{log}"
+        );
+        assert!(stop_at_bugs(|| Ok(())).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

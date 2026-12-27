@@ -4,8 +4,8 @@ mod sim;
 
 use rewind_core::engine;
 use rewind_core::platform::Platform;
-use rewind_core::status::{DriveMode, Outcome, Protection, Status};
-use rewind_core::types::{BootTarget, Booted, PlaceId, Stage};
+use rewind_core::status::{DriveMode, Outcome, Protection, Service, Status};
+use rewind_core::types::{BootTarget, PlaceId, Stage};
 use sim::{Command, Content, Rest, STRAY, Sim, cut_everywhere, timeline};
 
 const GAMES: &str = r"C:\Games";
@@ -47,8 +47,7 @@ fn listed(p: &dyn Platform) -> anyhow::Result<PlaceId> {
 
 fn look(p: &dyn Platform) -> anyhow::Result<Status> {
     let (state, booted) = (p.load_state()?, p.booted()?);
-    let used = matches!(booted, Booted::Session(_));
-    let mut status = engine::status(Some(&state), booted, used);
+    let mut status = engine::status(Some(&state), booted, Service::Done);
     let mut places = vec![];
     for place in &state.places {
         places.push((place.id, p.place_facts(place)?));
@@ -701,4 +700,10 @@ fn random_histories_with_a_folder_on_c() {
         }
     }
     assert!(done.iter().all(|n| *n > 100), "{done:?}");
+}
+
+#[test]
+#[ignore = "takes long, for before a release"]
+fn full_sweep() {
+    sim::full_sweep();
 }

@@ -3,14 +3,16 @@
 //! `rewind-ui --tray` shows the icon by the clock.
 //!
 //! For development: `rewind-ui --demo <state> [--picture FILE.ppm [WIDTH HEIGHT SCALE KEYS]]` and
-//! `rewind-ui --tray-picture FILE.ppm`.
+//! `rewind-ui --tray-picture FILE.ppm`. Only on Windows: `rewind-ui --demo-notice <kind>`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod accounts;
 mod demo;
 mod icon;
 mod look;
 mod model;
+mod notice;
 mod places;
 mod raster;
 mod runner;
@@ -38,6 +40,8 @@ fn main() -> ExitCode {
         ["--tray-picture", path] => window::save_tray_picture(path).map_err(Into::into),
         #[cfg(windows)]
         ["--tray"] => win::tray::run(),
+        #[cfg(windows)]
+        ["--demo-notice", kind] => win::notice::demo(kind).map_err(Into::into),
         #[cfg(windows)]
         [win::ELEVATED, ..] if !win::is_elevated() => Err("It needs administrator rights.".into()),
         #[cfg(windows)]

@@ -7,6 +7,7 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{self, PasswordHasher, PasswordVerifier};
 use rewind_core::types::Booted;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::Read;
 use zeroize::Zeroizing;
 
@@ -69,25 +70,16 @@ impl Record {
         now: u64,
         mut save: impl FnMut(&Record) -> Result<()>,
     ) -> Result<()> {
-        let mut tries = *self.tries(caller);
-        let mut wait = wait_after(tries.failed);
-        if wait > 0 && now < tries.last_try {
-            // The clock was set back. Without a new start, the wait could last for years.
-            tries.last_try = now;
-            *self.tries(caller) = tries;
+        let tries = self.tries(caller);
+        let (before, wait) = (*tries, tries.start(now));
+        if *tries != before {
             save(self)?;
         }
-        wait = (tries.last_try + wait).saturating_sub(now);
         if wait > 0 {
             bail!("Too many wrong passwords. Wait {wait} seconds, then try again.");
         }
-
-        tries.failed = tries.failed.saturating_add(1);
-        tries.last_try = now;
-        *self.tries(caller) = tries;
-        save(self)?;
         if !self.matches(password)? {
-            match wait_after(tries.failed) {
+            match wait_after(self.tries(caller).failed) {
                 0 => bail!("Wrong password."),
                 wait => bail!("Wrong password. Wait {wait} seconds, then try again."),
             }
@@ -114,6 +106,20 @@ impl Record {
     }
 }
 
+impl Tries {
+    /// Counts a try, or returns the seconds until one is allowed.
+    fn start(&mut self, now: u64) -> u64 {
+        // The clock was set back. The wait starts again, or it could last for years.
+        self.last_try = self.last_try.min(now);
+        let wait = (self.last_try + wait_after(self.failed)).saturating_sub(now);
+        if wait == 0 {
+            self.failed = self.failed.saturating_add(1);
+            self.last_try = now;
+        }
+        wait
+    }
+}
+
 /// Seconds to wait after this many wrong tries in a row.
 fn wait_after(failed: u32) -> u64 {
     match failed.checked_sub(FREE_TRIES) {
@@ -122,7 +128,7 @@ fn wait_after(failed: u32) -> u64 {
     }
 }
 
-fn check_new(password: &str) -> Result<()> {
+pub fn check_new(password: &str) -> Result<()> {
     if password.chars().count() < SHORTEST {
         bail!("The new password needs at least {SHORTEST} characters.");
     }
@@ -141,16 +147,21 @@ pub enum Caller {
     Pipe,
 }
 
-/// Whether a command must be given the current password before it does anything.
-pub fn is_needed(command: &Command, caller: Caller) -> bool {
+/// Whether a command must be given the current password before it does anything. `has_menu` is
+/// whether the boot menu shows the original Windows, which then has a password of its own.
+pub fn is_needed(command: &Command, caller: Caller, has_menu: bool) -> bool {
     match command {
-        Command::Status | Command::Service => false,
+        Command::Status | Command::Service | Command::Accounts => false,
+        // Anyone who may use the original Windows can restart it.
+        Command::Restart => false,
         // There is none yet. Setup asks for a new one.
         Command::Setup { .. } => false,
         // For a forgotten password. Limited by `check_reset` instead.
         Command::Password(PasswordAction::Reset) => false,
-        // The way to `password reset`. An administrator could do the same with bcdedit.
-        Command::Original => caller == Caller::Pipe,
+        // An interrupted start shows the same menu, and the original Windows asks for its own.
+        Command::Menu => false,
+        // The way to `password reset` for a forgotten password. With a menu, that is the way.
+        Command::Original => caller == Caller::Pipe || has_menu,
         _ => true,
     }
 }
@@ -172,8 +183,29 @@ pub fn check_reset(booted: Booted) -> Result<()> {
     Ok(())
 }
 
+/// A password is needed and there is none. `rewind-ui.exe` knows it by the exit code.
+#[derive(Debug)]
+pub struct NotGiven;
+
+impl std::error::Error for NotGiven {}
+
+impl fmt::Display for NotGiven {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("No password was given.")
+    }
+}
+
 /// Reads one password per line. Used for `--password-stdin`.
-pub fn read_lines<const N: usize>(mut input: impl Read) -> Result<[Secret; N]> {
+pub fn read_lines<const N: usize>(input: impl Read) -> Result<[Secret; N]> {
+    let lines = read_optional_lines(input)?;
+    if lines.iter().any(|line| line.is_empty()) {
+        bail!(NotGiven);
+    }
+    Ok(lines)
+}
+
+/// The same, but any of them can be missing, and is empty then.
+pub fn read_optional_lines<const N: usize>(mut input: impl Read) -> Result<[Secret; N]> {
     const LIMIT: usize = 4096;
     let mut bytes = Zeroizing::new([0u8; LIMIT]);
     let mut count = 0;
@@ -191,9 +223,6 @@ pub fn read_lines<const N: usize>(mut input: impl Read) -> Result<[Secret; N]> {
     let mut out = std::array::from_fn(|_| Secret::default());
     for line in &mut out {
         *line = Zeroizing::new(lines.next().unwrap_or_default().to_string());
-        if line.is_empty() {
-            bail!("No password was given.");
-        }
     }
     Ok(out)
 }
@@ -331,6 +360,82 @@ mod tests {
         record.unlock(GOOD, Caller::Pipe, 530, |_| Ok(())).unwrap();
     }
 
+    const HOUR: i64 = 3600;
+    /// Because of an empty battery on the board, or because a customer sets the clock.
+    const CLOCK_CHANGES: [i64; 6] = [
+        -HOUR,
+        -7 * HOUR,
+        -10 * 365 * 24 * HOUR,
+        HOUR,
+        7 * HOUR,
+        10 * 365 * 24 * HOUR,
+    ];
+    const LAST: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_clock_change_never_locks_the_owner_out() {
+        for step in CLOCK_CHANGES {
+            for failed in (0..=6).chain([100, u32::MAX]) {
+                let now = LAST.checked_add_signed(step).unwrap();
+                let mut tries = Tries {
+                    failed,
+                    last_try: LAST,
+                };
+                let wait = tries.start(now);
+                let expected = if step < 0 { wait_after(failed) } else { 0 };
+                assert_eq!(wait, expected, "{failed} wrong, {step} s");
+                assert!(wait <= LONGEST_WAIT && tries.last_try <= now);
+                if wait > 0 {
+                    assert_eq!(tries.start(now + wait), 0);
+                }
+            }
+        }
+    }
+
+    /// Setting it forward looks like the time that has passed, so it gives the one try that comes
+    /// after every wait, and never more.
+    #[test]
+    fn a_clock_change_gives_no_free_tries() {
+        for step in CLOCK_CHANGES {
+            for failed in 0..=6 {
+                let now = LAST.checked_add_signed(step).unwrap();
+                let mut tries = Tries {
+                    failed,
+                    last_try: LAST,
+                };
+                let tried = (0..20).filter(|_| tries.start(now) == 0).count() as u32;
+                let after_wait = u32::from(step > 0);
+                let allowed = FREE_TRIES.saturating_sub(failed).max(after_wait);
+                assert_eq!(tried, allowed, "{failed} wrong, {step} s");
+                assert_eq!(tries.failed, failed + tried);
+            }
+        }
+    }
+
+    /// Files from before the two sides were counted apart, and new ones, with the real password.
+    #[test]
+    fn the_right_password_works_after_a_clock_change() {
+        let hash = Record::new(GOOD).unwrap().hash;
+        for failed in [0, 4, 6] {
+            let count = format!(r#""failed":{failed},"last_try":{LAST}"#);
+            let old = format!(r#"{{"hash":"{hash}",{count}}}"#);
+            let new = format!(r#"{{"hash":"{hash}",{count},"admin":{{{count}}}}}"#);
+            for (file, caller) in [
+                (&old, Caller::Pipe),
+                (&old, Caller::Admin),
+                (&new, Caller::Admin),
+            ] {
+                let mut record: Record = serde_json::from_str(file).unwrap();
+                let now = LAST - 7 * HOUR as u64;
+                let mut first = || record.unlock(GOOD, caller, now, |_| Ok(()));
+                if let Err(e) = first() {
+                    assert!(failed == 6 && e.to_string().contains("Wait 60 seconds"));
+                    record.unlock(GOOD, caller, now + 60, |_| Ok(())).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_damaged_record_never_unlocks() {
         let mut record = Record::new(GOOD).unwrap();
@@ -362,18 +467,25 @@ mod tests {
             Command::Password(Check),
             Command::Password(Change),
         ] {
-            assert!(is_needed(&command, Caller::Admin), "{command:?}");
-            assert!(is_needed(&command, Caller::Pipe), "{command:?}");
+            assert!(is_needed(&command, Caller::Admin, false), "{command:?}");
+            assert!(is_needed(&command, Caller::Pipe, false), "{command:?}");
         }
-        for command in [Command::Status, Command::Service, Command::Password(Reset)] {
-            assert!(!is_needed(&command, Caller::Admin), "{command:?}");
+        for command in [
+            Command::Status,
+            Command::Service,
+            Command::Menu,
+            Command::Password(Reset),
+        ] {
+            assert!(!is_needed(&command, Caller::Admin, true), "{command:?}");
         }
     }
 
     #[test]
-    fn only_an_administrator_reaches_the_original_windows_without_the_password() {
-        assert!(!is_needed(&Command::Original, Caller::Admin));
-        assert!(is_needed(&Command::Original, Caller::Pipe));
+    fn a_forgotten_password_always_leaves_a_way_to_the_original_windows() {
+        assert!(!is_needed(&Command::Original, Caller::Admin, false));
+        // Here the way is the menu.
+        assert!(is_needed(&Command::Original, Caller::Admin, true));
+        assert!(is_needed(&Command::Original, Caller::Pipe, false));
     }
 
     #[test]
@@ -395,5 +507,12 @@ mod tests {
         assert!(read("only one\n").is_err());
         assert!(read("\n\n").is_err());
         assert!(read_lines::<1>(&b"\xff\xfe\n"[..]).is_err());
+        let optional = |text: &str| {
+            let lines = read_optional_lines::<3>(text.as_bytes()).unwrap();
+            lines.map(|l| l.to_string())
+        };
+        assert_eq!(optional("one"), ["one", "", ""]);
+        assert_eq!(optional("one\r\n\r\nthree\r\n"), ["one", "", "three"]);
+        assert_eq!(optional(""), ["", "", ""]);
     }
 }

@@ -47,8 +47,15 @@ pub struct State {
     pub layers: Vec<Layer>,
     /// The session prepared for the next boot.
     pub fresh: Session,
+    /// Why the last freeze failed. The thawed layer goes on until the next freeze or discard.
+    #[serde(default)]
+    pub not_locked: Option<String>,
     /// Automatic reboots in a row caused by starting an already used session.
     pub used_boots: u8,
+    /// How often the layer that is being locked in was started only to be closed. A version without
+    /// this field drops it.
+    #[serde(default)]
+    pub close_tries: u8,
     /// Drives and folders whose files are in Rewind, or on their way in or out.
     #[serde(default)]
     pub places: Vec<Place>,

@@ -2,7 +2,7 @@
 //! send anything here, so a request has one fixed size and shape, and everything else is refused.
 
 use crate::cli::{Command, DriveAction, PasswordAction, Setting};
-use crate::password::{self, LONGEST, Passwords, Secret};
+use crate::password::{self, Caller, LONGEST, Passwords, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use rewind_core::status::Outcome;
 use zeroize::Zeroizing;
@@ -19,7 +19,7 @@ pub const ANSWER_LIMIT: usize = 16 * 1024;
 const LONGEST_MESSAGE: usize = 2000;
 
 /// The only commands the service does for others.
-const NUMBERS: std::ops::RangeInclusive<u8> = 1..=10;
+const NUMBERS: std::ops::RangeInclusive<u8> = 1..=11;
 
 /// `drive` is 0 or a letter from A to Z.
 fn command(number: u8, drive: u8) -> Option<Command> {
@@ -42,6 +42,7 @@ fn command(number: u8, drive: u8) -> Option<Command> {
         10 => Command::Drives(DriveAction::Clean {
             drive: drive.into(),
         }),
+        11 => Command::Menu,
         _ => return None,
     };
     let valid = match command {
@@ -107,7 +108,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request> {
         current: field(current)?,
         new: field(new)?,
     };
-    ensure!(passwords.current.is_some(), "missing password");
+    let needed = password::is_needed(&command, Caller::Pipe, false);
+    ensure!(passwords.current.is_some() || !needed, "missing password");
+    ensure!(needed || passwords.current.is_none(), "unexpected password");
     ensure!(
         passwords.new.is_some() == password::is_new_needed(&command),
         "missing or unexpected new password"
@@ -144,7 +147,6 @@ pub fn decode_answer(bytes: &[u8]) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::password::Caller;
 
     fn secret(text: &str) -> Option<Secret> {
         Some(Secret::new(text.to_string()))
@@ -178,12 +180,15 @@ mod tests {
     fn every_command_arrives_as_it_was_sent() {
         for command in all() {
             let new = password::is_new_needed(&command).then(|| secret("new one").unwrap());
-            let sent = bytes(command.clone(), secret("p\u{e4}ssword"), new);
+            let needed = password::is_needed(&command, Caller::Pipe, false);
+            let current = secret("p\u{e4}ssword").filter(|_| needed);
+            let sent = bytes(command.clone(), current, new);
             assert_eq!(sent.len(), REQUEST_SIZE);
             let got = decode(&sent).unwrap();
             assert_eq!(got.command, command);
             assert!(got.restart);
-            assert_eq!(got.passwords.current.unwrap().as_str(), "p\u{e4}ssword");
+            let current = got.passwords.current.map(|p| p.to_string());
+            assert_eq!(current.as_deref(), needed.then_some("p\u{e4}ssword"));
             assert_eq!(
                 got.passwords.new.is_some(),
                 password::is_new_needed(&command)
@@ -192,9 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn every_accepted_command_needs_the_password() {
-        for command in all() {
-            assert!(password::is_needed(&command, Caller::Pipe), "{command:?}");
+    fn only_the_menu_needs_no_password() {
+        let menu = decode(&bytes(Command::Menu, None, None)).unwrap();
+        assert_eq!(menu.command, Command::Menu);
+        for command in all().filter(|command| *command != Command::Menu) {
+            assert!(
+                password::is_needed(&command, Caller::Pipe, false),
+                "{command:?}"
+            );
             // Refused while reading the message, before anything looks at who sent it.
             let new = password::is_new_needed(&command).then(|| secret("new one").unwrap());
             assert_eq!(error(&bytes(command, None, new)), "missing password");
@@ -208,9 +218,12 @@ mod tests {
                 size_gb: 64,
                 keep_outside: vec![],
                 freeze_drive: vec![],
+                check_account: None,
                 yes: true,
             },
             Command::Uninstall { yes: true },
+            Command::Accounts,
+            Command::Restart,
             Command::Repair,
             Command::Status,
             Command::Service,
@@ -262,9 +275,11 @@ mod tests {
             error(&sent)
         };
         assert_eq!(change(3, b'1'), "unknown format");
-        for number in [0, 8, 9, 10, 11, 255] {
+        for number in [0, 8, 9, 10, 12, 255] {
             assert_eq!(change(4, number), "unknown command");
         }
+        // The menu takes no password.
+        assert_eq!(change(4, 11), "unexpected password");
         assert_eq!(change(5, 2), "unknown option");
         // Only the commands for drives take a drive.
         assert_eq!(change(6, b'D'), "unknown command");

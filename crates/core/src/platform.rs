@@ -2,6 +2,38 @@ use crate::types::{
     BootTarget, Booted, DiskId, DriveFacts, FolderFacts, LayerId, Place, PlaceFacts, Session, State,
 };
 use anyhow::{Result, bail};
+use std::fmt;
+
+/// From [`Platform::create_template`]: trying again would not help. The first sentence is the reason,
+/// and more sentences can say what the owner can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CannotLock(pub String);
+
+impl fmt::Display for CannotLock {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotLock {}
+
+/// From `engine::on_boot` and `engine::repair`: a freeze failed, and so did the way back to the
+/// thawed layer. The next start tries again. The two parts are for a caller that writes its own `problem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoWayBack {
+    /// The error on the way back, and with it what the owner has to do now.
+    pub problem: String,
+    /// "Why the freeze failed: " and one sentence.
+    pub why: String,
+}
+
+impl fmt::Display for NoWayBack {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} {}", self.problem, self.why)
+    }
+}
+
+impl std::error::Error for NoWayBack {}
 
 /// The operations Rewind needs from Windows. Each one either finishes completely and is
 /// flushed to disk, or leaves the old result in place, so power can be lost between any two.
@@ -17,13 +49,30 @@ pub trait Platform {
     /// Replaces a session disk with a copy of the layer's template. Never the running session.
     fn refresh_session(&mut self, session: Session, layer: LayerId) -> Result<()>;
     /// Creates `disks\template-<layer>.vhdx`, an empty child. The layer must not be in use.
+    /// If the layer cannot be locked in, fails with [`CannotLock`] and leaves everything as it was,
+    /// also an older template: `repair` calls this for layers that are in use.
     fn create_template(&mut self, layer: LayerId) -> Result<()>;
+    /// Whether Windows closed this layer the last time it ran. If not, it still has its full size.
+    /// Also true if the layer has a template, because then it must not start again. An error counts
+    /// as true. Changes nothing.
+    fn closed_cleanly(&self, _layer: LayerId) -> Result<bool> {
+        Ok(true)
+    }
+    /// Deletes everything made from the layer by `create_template` and takes away its write
+    /// protection, so that it can be started again. Only called while no session is built on it.
+    /// The files must be gone from the disk before this returns, also if there were none.
+    /// An error is shown to the owner as it is, so it says what to do, in full sentences.
+    fn unlock_layer(&mut self, _layer: LayerId) -> Result<()> {
+        bail!("This build cannot go back to a thawed layer")
+    }
     /// Creates `disks\layer-<layer>.vhdx` as a copy of the parent's template and points the
     /// maintenance boot entry at it.
     fn create_layer(&mut self, layer: LayerId, parent: LayerId) -> Result<()>;
     /// Deletes a layer and its template. Succeeds if they are already gone.
     fn delete_layer(&mut self, layer: LayerId) -> Result<()>;
 
+    /// Fails if the disk of the target is missing. Is also called for the default that is set
+    /// already, and for the running session.
     fn set_default(&mut self, target: BootTarget) -> Result<()>;
     fn reboot(&mut self) -> Result<()>;
 

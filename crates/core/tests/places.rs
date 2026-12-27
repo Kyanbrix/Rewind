@@ -4,7 +4,7 @@ mod sim;
 
 use rewind_core::engine;
 use rewind_core::platform::Platform;
-use rewind_core::status::{DriveMode, Outcome, Protection, Status};
+use rewind_core::status::{DriveMode, Outcome, Protection, Service, Status};
 use rewind_core::types::{BootTarget, Booted, PlaceId, Stage};
 use sim::{Command, GB, Rest, Sim, cut_everywhere, timeline};
 
@@ -133,8 +133,7 @@ fn with_updates(thawed: bool, names: &[&str], updates: &[u32]) -> Rest {
 }
 
 fn status(sim: &Sim) -> Status {
-    let used = matches!(sim.booted, Booted::Session(_));
-    let mut status = engine::status(Some(&sim.state), sim.booted, used);
+    let mut status = engine::status(Some(&sim.state), sim.booted, Service::Done);
     let drives = sim
         .places
         .iter()
@@ -154,45 +153,62 @@ fn status(sim: &Sim) -> Status {
 /// Every flow with one and with two places. Windows and the places must change together.
 #[test]
 fn windows_and_places_agree() {
-    for names in [&[D][..], &[DOCS], &[D, DOCS], &[D, INSIDE]] {
-        let frozen = updated(names);
-        let one = |thawed| with_updates(thawed, names, &[1]);
-        cut_everywhere(frozen.clone(), None, one(false), one(false));
-        cut_everywhere(frozen.clone(), Some(engine::thaw), one(false), one(true));
+    std::thread::scope(|threads| {
+        for names in [&[D][..], &[DOCS], &[D, DOCS], &[D, INSIDE]] {
+            threads.spawn(|| places_agree(names));
+        }
+    });
+}
 
-        let mut thawed = frozen;
-        run(&mut thawed, engine::thaw);
-        update(&mut thawed, names, 2);
-        let two = |thawed| with_updates(thawed, names, &[1, 2]);
-        cut_everywhere(thawed.clone(), None, two(true), two(true));
-        cut_everywhere(thawed.clone(), Some(engine::freeze), two(true), two(false));
-        cut_everywhere(thawed.clone(), Some(engine::discard), two(true), one(false));
-        let mut original = thawed.clone();
-        original.start_from_menu(BootTarget::Original);
-        cut_everywhere(
-            original.clone(),
-            Some(engine::discard),
-            two(true),
-            one(false),
-        );
-        cut_everywhere(original, Some(engine::repair), two(true), two(true));
+fn places_agree(names: &[&'static str]) {
+    let frozen = updated(names);
+    let one = |thawed| with_updates(thawed, names, &[1]);
+    cut_everywhere(frozen.clone(), None, one(false), one(false));
+    cut_everywhere(frozen.clone(), Some(engine::thaw), one(false), one(true));
 
-        run(&mut thawed, engine::freeze);
-        cut_everywhere(
-            thawed.clone(),
-            Some(engine::rollback),
-            two(false),
-            one(false),
-        );
-        thawed.start_from_menu(BootTarget::Original);
-        cut_everywhere(
-            thawed.clone(),
-            Some(engine::rollback),
-            two(false),
-            one(false),
-        );
-        cut_everywhere(thawed, Some(engine::repair), two(false), two(false));
-    }
+    let mut thawed = frozen;
+    run(&mut thawed, engine::thaw);
+    update(&mut thawed, names, 2);
+    let two = |thawed| with_updates(thawed, names, &[1, 2]);
+    cut_everywhere(thawed.clone(), None, two(true), two(true));
+    cut_everywhere(thawed.clone(), Some(engine::freeze), two(true), two(false));
+    cut_everywhere(thawed.clone(), Some(engine::discard), two(true), one(false));
+    let mut damaged = thawed.clone();
+    damaged.cannot_lock = true;
+    cut_everywhere(damaged.clone(), Some(engine::freeze), two(true), two(true));
+    damaged.no_room = true;
+    assert!(damaged.command(engine::freeze, false));
+    assert!(damaged.start_without_way_back());
+    assert!(names.iter().all(|name| !damaged.shows_originals(name)));
+    damaged.no_room = false;
+    cut_everywhere(damaged.clone(), None, two(true), two(true));
+    damaged.cannot_lock = false;
+    cut_everywhere(damaged, None, two(false), two(false));
+    let mut original = thawed.clone();
+    original.start_from_menu(BootTarget::Original);
+    cut_everywhere(
+        original.clone(),
+        Some(engine::discard),
+        two(true),
+        one(false),
+    );
+    cut_everywhere(original, Some(engine::repair), two(true), two(true));
+
+    run(&mut thawed, engine::freeze);
+    cut_everywhere(
+        thawed.clone(),
+        Some(engine::rollback),
+        two(false),
+        one(false),
+    );
+    thawed.start_from_menu(BootTarget::Original);
+    cut_everywhere(
+        thawed.clone(),
+        Some(engine::rollback),
+        two(false),
+        one(false),
+    );
+    cut_everywhere(thawed, Some(engine::repair), two(false), two(false));
 }
 
 #[test]
@@ -690,7 +706,7 @@ fn status_names_what_the_owner_needs() {
             .contains("not up to date")
     );
 
-    let mut full = engine::status(Some(&sim.state), sim.booted, true);
+    let mut full = engine::status(Some(&sim.state), sim.booted, Service::Done);
     let mut places = vec![];
     for place in &sim.state.places {
         let mut facts = sim.place_facts(place).unwrap();
@@ -840,4 +856,10 @@ fn random_histories_with_places() {
         }
     }
     assert!(done.iter().all(|n| *n > 20), "{done:?}");
+}
+
+#[test]
+#[ignore = "takes long, for before a release"]
+fn full_sweep() {
+    sim::full_sweep();
 }

@@ -1,5 +1,8 @@
-use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use super::security::with_rights;
+use anyhow::{Context, Error, Result};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject,
 };
@@ -8,6 +11,9 @@ use windows::core::{PCWSTR, w};
 const WAIT_MS: u32 = 30_000;
 const COMMAND: PCWSTR = w!(r"Global\RewindCommand");
 const COPY: PCWSTR = w!(r"Global\RewindCopy");
+/// Without this, what the service creates is closed to an administrator: SYSTEM gives others only
+/// the right to look. `CreateMutexW` and `CreateEventW` ask for all rights, also of what exists.
+const RIGHTS: PCWSTR = w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
 /// Held while anything of Rewind changes, so the boot service and a command never overlap.
 /// Windows frees it when the program stops, however it stops.
@@ -26,7 +32,7 @@ impl Lock {
 
     pub fn take() -> Result<Lock> {
         Self::wait(COMMAND)?.context(
-            "Another Rewind command is still running. Nothing was changed. Try again in a minute.",
+            "Another Rewind command is still running. Nothing was changed. Try again in a minute. If this message comes back, restart the PC.",
         )
     }
 
@@ -48,9 +54,22 @@ impl Lock {
     }
 }
 
-/// Created by an administrator or the system, so standard users cannot open it.
+/// Only the system and elevated administrators can open it.
 fn create(name: PCWSTR) -> Result<HANDLE> {
-    unsafe { CreateMutexW(None, false, name) }.context("Could not check for another Rewind command")
+    with_rights(RIGHTS, |rights| unsafe {
+        CreateMutexW(Some(rights), false, name)
+    })?
+    .map_err(|e| explain(e, "Could not check for another Rewind command"))
+}
+
+fn explain(error: windows::core::Error, what: &'static str) -> Error {
+    if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        Error::msg(
+            "Another program keeps Rewind from doing this. Nothing was changed. Restart the PC and try again.",
+        )
+    } else {
+        Error::from(error).context(what)
+    }
 }
 
 impl Drop for Lock {
@@ -81,8 +100,10 @@ impl Signal {
     };
 
     fn open(&self) -> Result<HANDLE> {
-        unsafe { CreateEventW(None, self.stays_on, false, self.name) }
-            .context("Could not reach the other programs of Rewind")
+        with_rights(RIGHTS, |rights| unsafe {
+            CreateEventW(Some(rights), self.stays_on, false, self.name)
+        })?
+        .map_err(|e| explain(e, "Could not reach the other programs of Rewind"))
     }
 
     fn with<T>(&self, action: impl FnOnce(HANDLE) -> windows::core::Result<T>) -> Result<T> {
@@ -111,5 +132,93 @@ impl Signal {
     pub fn is_on(&self) -> bool {
         self.with(|h| Ok(unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0))
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::core::PWSTR;
+
+    fn rights_of(object: HANDLE) -> String {
+        let (what, mut found) = (DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR::default());
+        let mut text = PWSTR::null();
+        unsafe {
+            GetSecurityInfo(
+                object,
+                SE_KERNEL_OBJECT,
+                what,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut found),
+            )
+            .ok()
+            .unwrap();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                found,
+                SDDL_REVISION_1,
+                what,
+                &mut text,
+                None,
+            )
+            .unwrap();
+            let out = text.to_string().unwrap();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(found.0)));
+            out
+        }
+    }
+
+    /// An account without elevation has "Administrators" only to be refused, so it gets nothing.
+    #[test]
+    fn only_the_system_and_administrators_may_use_it() {
+        const TEST: Signal = Signal {
+            name: w!(r"Global\RewindTestSignal"),
+            stays_on: false,
+        };
+        for object in [
+            create(w!(r"Global\RewindTestLock")).unwrap(),
+            TEST.open().unwrap(),
+        ] {
+            let rights = rights_of(object);
+            unsafe { CloseHandle(object) }.unwrap();
+            println!("{rights}");
+            assert_eq!(rights.matches("(A;;").count(), 2, "{rights}");
+            assert_eq!(rights.matches('(').count(), 2, "{rights}");
+            assert!(
+                rights.contains(";;;SY)") && rights.contains(";;;BA)"),
+                "{rights}"
+            );
+        }
+    }
+
+    /// In a running session, these are the ones that the service made.
+    #[test]
+    fn this_account_can_use_what_the_service_made() {
+        drop(Lock::take().unwrap());
+        for signal in [Signal::WORK, Signal::STOP_COPY] {
+            unsafe { CloseHandle(signal.open().unwrap()) }.unwrap();
+        }
+        unsafe { CloseHandle(create(COPY).unwrap()) }.unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_is_closed_to_everybody_gives_advice() {
+        let name = w!(r"Global\RewindTestClosed");
+        let closed = with_rights(w!("D:P"), |rights| unsafe {
+            CreateMutexW(Some(rights), false, name)
+        });
+        let closed = closed.unwrap().unwrap();
+        let error = format!("{:#}", create(name).unwrap_err());
+        unsafe { CloseHandle(closed) }.unwrap();
+        assert!(error.contains("Restart the PC and try again"), "{error}");
     }
 }

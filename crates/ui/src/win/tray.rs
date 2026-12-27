@@ -2,13 +2,12 @@
 //! state.
 
 use crate::{
-    icon,
     model::{State, StatusResult},
     report,
     runner::{Backend, Rewind},
     tray::{self, Answer, Input, Reminder, Warning},
 };
-use std::{cell::RefCell, env, error::Error, process::Command, sync::mpsc, thread};
+use std::{cell::RefCell, env, error::Error, process::Command, sync::mpsc, thread, time::Duration};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -21,14 +20,13 @@ use windows::{
                 NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
-                CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
-                GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR,
-                MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-                RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, TPM_NONOTIFY,
-                TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-                WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_TIMER, WNDCLASSW,
-                WS_OVERLAPPED,
+                AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
+                DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetMessageW,
+                GetSystemMetrics, HICON, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+                SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
+                TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+                WM_LBUTTONDBLCLK, WM_NULL, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -37,6 +35,7 @@ use windows::{
 
 const FROM_ICON: u32 = WM_APP + 1;
 const CHECKED: u32 = WM_APP + 2;
+const NOTICE: u32 = WM_APP + 3;
 /// The `windows` crate does not have it.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TIMER: usize = 1;
@@ -46,6 +45,7 @@ struct Tray {
     state: State,
     icon: HICON,
     checking: bool,
+    last_good: tray::Good,
     menu_open: bool,
     reminder: Reminder,
     warning: Warning,
@@ -107,6 +107,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         state: State::Checking,
         icon: HICON::default(),
         checking: false,
+        last_good: tray::Good::default(),
         menu_open: false,
         reminder: Reminder::default(),
         warning: Warning::default(),
@@ -120,6 +121,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         tray.show(State::Checking);
         tray.check();
     });
+    super::notice::watch(window, NOTICE);
     let mut message = MSG::default();
     // SAFETY: the usual message loop. -1 means an error and ends it.
     unsafe {
@@ -142,12 +144,9 @@ impl Tray {
     }
 
     fn show(&mut self, state: State) {
-        // SAFETY: the bitmap is complete and Windows copies it.
-        let icon = unsafe {
-            let size = GetSystemMetrics(SM_CXSMICON).max(16);
-            let bitmap = icon::bitmap(tray::icon(state), size as u32);
-            CreateIconFromResourceEx(&bitmap, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR)
-        };
+        // SAFETY: no pointers.
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let icon = super::make_icon(tray::icon(state), size);
         let old = std::mem::replace(&mut self.icon, icon.unwrap_or_default());
         self.state = state;
         self.update();
@@ -192,6 +191,7 @@ impl Tray {
         if std::mem::replace(&mut self.checking, true) {
             return;
         }
+        self.wake_after(tray::OVERDUE);
         let sender = self.sender.clone();
         // Windows handles are not `Send`, but posting to a window is allowed from any thread.
         let window = self.window.0 as isize;
@@ -207,17 +207,37 @@ impl Tray {
             self.checking = false;
             let now = super::uptime();
             self.hint = status.as_ref().ok().and_then(|s| s.warning.clone());
-            self.show(State::now(Some(&status), now));
+            let state = tray::state(Some(&status), now, self.last_good);
+            if status.is_ok() {
+                self.last_good = tray::Good {
+                    time: now,
+                    saving: state == State::Saving,
+                };
+            }
+            self.show(state);
             if self.reminder.is_due(self.state, now) {
                 self.remind();
             }
             if self.warning.is_due(self.state) {
                 open();
             }
-            let next = self.state.recheck().as_millis() as u32;
-            // SAFETY: a timer of our own window. The same number replaces the old one.
-            unsafe { SetTimer(Some(self.window), TIMER, next, None) };
+            self.wake_after(self.state.recheck());
         }
+    }
+
+    fn wake_after(&self, time: Duration) {
+        // SAFETY: a timer of our own window. The same number replaces the old one.
+        unsafe { SetTimer(Some(self.window), TIMER, time.as_millis() as u32, None) };
+    }
+
+    fn timer(&mut self) {
+        if !self.checking {
+            return self.check();
+        }
+        // The answer is overdue. The state from before must not stay, above all not FROZEN.
+        self.hint = None;
+        self.show(tray::state(None, super::uptime(), self.last_good));
+        self.wake_after(tray::OVERDUE);
     }
 }
 
@@ -246,11 +266,13 @@ unsafe extern "system" fn procedure(
                 Answer::Open => open(),
             }
         }
+        NOTICE => super::notice::changed(),
         CHECKED => {
             with(Tray::take_results);
         }
         WM_TIMER => {
-            with(Tray::check);
+            with(Tray::timer);
+            super::notice::watch(window, NOTICE);
         }
         WM_DESTROY => {
             with(|tray| {

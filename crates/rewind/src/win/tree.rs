@@ -3,6 +3,8 @@
 //! which are set last, after its contents were read back and compared.
 
 use super::lock::Signal;
+use super::security::with_rights;
+use crate::rights;
 use anyhow::{Context, Result, bail, ensure};
 use blake2::{Blake2b512, Digest};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,14 +20,14 @@ use windows::Win32::Foundation::{
     HANDLE, HLOCAL, LUID, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+    GetKernelObjectSecurity, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SetKernelObjectSecurity, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES,
 };
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -122,7 +124,7 @@ fn raw(file: &File) -> HANDLE {
     HANDLE(file.as_raw_handle())
 }
 
-fn get<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T> {
+pub fn get<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T> {
     let mut info = T::default();
     let size = size_of::<T>() as u32;
     unsafe { GetFileInformationByHandleEx(raw(file), class, (&raw mut info).cast(), size) }?;
@@ -162,26 +164,13 @@ fn entry_of(file: &File) -> Result<Entry> {
 pub fn make_private(path: &Path) -> Result<bool> {
     const RIGHTS: PCWSTR = w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     if path.symlink_metadata().is_err() {
-        let mut found = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                RIGHTS,
-                SDDL_REVISION_1,
-                &mut found,
-                None,
-            )?;
-            let attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: found.0,
-                bInheritHandle: false.into(),
-            };
-            let made = CreateDirectoryW(&HSTRING::from(path), Some(&attributes));
-            LocalFree(Some(HLOCAL(found.0)));
-            made.with_context(|| format!("Could not create {}", path.display()))?;
-        }
+        with_rights(RIGHTS, |attributes| unsafe {
+            CreateDirectoryW(&HSTRING::from(path), Some(attributes))
+        })?
+        .with_context(|| format!("Could not create {}", path.display()))?;
     }
     let folder = open(path, GENERIC_READ.0, OPEN_EXISTING)?;
-    let rights = rights(&folder)?;
+    let rights = rights_in(&folder)?;
     let ours = ["O:BA", "O:SY"]
         .iter()
         .any(|owner| rights.starts_with(owner))
@@ -354,36 +343,169 @@ fn plain_digest(path: &Path, buffer: &mut [u8]) -> Result<Vec<u8>> {
 }
 
 /// Owner and rights as text.
-fn rights(file: &File) -> Result<String> {
-    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    let mut found = PSECURITY_DESCRIPTOR::default();
+fn rights_in(file: &File) -> Result<String> {
+    security(file, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+}
+
+/// What is stored in the file. `GetSecurityInfo` would compare it with the folder above, and tell
+/// other rights after that folder changed. Windows wants an alignment of 4.
+fn descriptor(file: &File, what: OBJECT_SECURITY_INFORMATION) -> Result<Vec<u32>> {
+    let mut size = 0;
+    // Fails, and tells the size.
+    let _ = unsafe { GetKernelObjectSecurity(raw(file), what.0, None, 0, &mut size) };
+    let mut out = vec![0u32; size.div_ceil(4).max(1) as usize];
+    let place = PSECURITY_DESCRIPTOR(out.as_mut_ptr().cast());
+    unsafe { GetKernelObjectSecurity(raw(file), what.0, Some(place), size, &mut size) }?;
+    Ok(out)
+}
+
+fn security(file: &File, what: OBJECT_SECURITY_INFORMATION) -> Result<String> {
+    let mut found = descriptor(file, what)?;
     let mut text = PWSTR::null();
     unsafe {
-        GetSecurityInfo(
-            raw(file),
-            SE_FILE_OBJECT,
-            what,
-            None,
-            None,
-            None,
-            None,
-            Some(&mut found),
-        )
-        .ok()?;
-        let result = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            found,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            PSECURITY_DESCRIPTOR(found.as_mut_ptr().cast()),
             SDDL_REVISION_1,
             what,
             &mut text,
             None,
-        );
-        LocalFree(Some(HLOCAL(found.0)));
-        result?;
+        )?;
         let out = text.to_string();
         LocalFree(Some(HLOCAL(text.0.cast())));
-        // These flags only tell how the rights came about.
-        Ok(out?.replace("D:PAI", "D:P").replace("D:AI", "D:"))
+        Ok(rights::plain(&out?))
     }
+}
+
+/// What makes up the rights of a file. The label is its integrity level.
+const RIGHTS: OBJECT_SECURITY_INFORMATION = OBJECT_SECURITY_INFORMATION(
+    OWNER_SECURITY_INFORMATION.0
+        | GROUP_SECURITY_INFORMATION.0
+        | DACL_SECURITY_INFORMATION.0
+        | LABEL_SECURITY_INFORMATION.0,
+);
+
+/// Gives `to` the owner and rights of `from`, reads them back, and changes nothing in it. A link
+/// itself is changed, not what it shows. Needs `use_backup_rights`, because Windows itself owns the
+/// root of its drive.
+pub fn copy_rights(from: &Path, to: &Path) -> Result<()> {
+    let show = || {
+        format!(
+            "Could not copy the rights of {} to {}",
+            from.display(),
+            to.display()
+        )
+    };
+    let source = open(from, READ_CONTROL.0, OPEN_EXISTING).with_context(show)?;
+    let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+    let target = open(to, access.0, OPEN_EXISTING).with_context(show)?;
+    // Without a label, Windows would write an empty list.
+    let has_label = |path| rights_of(path).map(|text| rights::has_label(&text));
+    let mut what = RIGHTS;
+    if !has_label(from)? && !has_label(to)? {
+        what.0 &= !LABEL_SECURITY_INFORMATION.0;
+    }
+    let mut found = descriptor(&source, what).with_context(show)?;
+    let found = PSECURITY_DESCRIPTOR(found.as_mut_ptr().cast());
+    unsafe { SetKernelObjectSecurity(raw(&target), what, found) }.with_context(show)?;
+    let name = to.display().to_string();
+    rights::check(&name, &rights_of(to)?, &rights_of(from)?)
+}
+
+/// Whether a folder is protected from the one above it is left out: Windows may drop that.
+pub fn rights_of(path: &Path) -> Result<String> {
+    let show = || format!("Could not read the rights of {}", path.display());
+    let file = open(path, READ_CONTROL.0, OPEN_EXISTING).with_context(show)?;
+    Ok(security(&file, RIGHTS)
+        .with_context(show)?
+        .replace("D:P", "D:"))
+}
+
+/// Without "archive" and "normal", which mean nothing here.
+const KEPT: u32 = SETTABLE & !(FILE_ATTRIBUTE_ARCHIVE.0 | FILE_ATTRIBUTE_NORMAL.0);
+
+pub fn attributes_of(path: &Path) -> Result<u32> {
+    let show = || format!("Could not read the attributes of {}", path.display());
+    let file = open(path, FILE_READ_ATTRIBUTES.0, OPEN_EXISTING).with_context(show)?;
+    let info: FILE_BASIC_INFO = get(&file, FileBasicInfo).with_context(show)?;
+    Ok(info.FileAttributes & KEPT)
+}
+
+pub fn set_attributes(path: &Path, attributes: u32) -> Result<()> {
+    let show = || format!("Could not change the attributes of {}", path.display());
+    let file = open(path, FILE_WRITE_ATTRIBUTES.0, OPEN_EXISTING).with_context(show)?;
+    // Times that are 0 stay as they are.
+    let info = FILE_BASIC_INFO {
+        FileAttributes: match attributes {
+            0 => FILE_ATTRIBUTE_NORMAL.0,
+            some => some,
+        },
+        ..Default::default()
+    };
+    set(&file, FileBasicInfo, &info).with_context(show)
+}
+
+/// Makes the root of a volume like another one, apart from what is in it.
+pub fn copy_root(from: &Path, to: &Path) -> Result<()> {
+    copy_rights(from, to)?;
+    let wanted = attributes_of(from)?;
+    if attributes_of(to)? != wanted {
+        set_attributes(to, wanted)?;
+    }
+    let now = attributes_of(to)?;
+    ensure!(
+        now == wanted,
+        "{} has the attributes {now:#x} and not {wanted:#x}",
+        to.display()
+    );
+    Ok(())
+}
+
+/// What a copy can lose without a message.
+#[derive(Debug, PartialEq)]
+struct Look {
+    rights: String,
+    attributes: u32,
+    link: Option<PathBuf>,
+    short_name: String,
+}
+
+fn look(path: &Path) -> Result<Look> {
+    let mut found = WIN32_FIND_DATAW::default();
+    unsafe {
+        let search = FindFirstFileW(&HSTRING::from(path), &mut found)?;
+        let _ = FindClose(search);
+    }
+    let short = &found.cAlternateFileName;
+    let end = short.iter().position(|&c| c == 0).unwrap_or(short.len());
+    let is_link = found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    Ok(Look {
+        rights: rights_of(path)?,
+        attributes: found.dwFileAttributes & KEPT,
+        // Other kinds, such as OneDrive files, have no target.
+        link: is_link.then(|| fs::read_link(path).unwrap_or_default()),
+        short_name: String::from_utf16_lossy(&short[..end]),
+    })
+}
+
+/// Compares some names in two folders, and says what is not the same.
+pub fn differences(original: &Path, copy: &Path, names: &[PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        // Not on every PC.
+        if original.join(name).symlink_metadata().is_err() {
+            continue;
+        }
+        let show = name.display();
+        match (look(&original.join(name)), look(&copy.join(name))) {
+            (Ok(old), Ok(new)) if old != new => {
+                out.push(format!("{show} is {new:?}, and the original is {old:?}"))
+            }
+            (Ok(_), Ok(_)) => {}
+            (Err(e), _) => out.push(format!("{show} cannot be read in the original: {e:#}")),
+            (_, Err(e)) => out.push(format!("{show} cannot be read in the copy: {e:#}")),
+        }
+    }
+    out
 }
 
 /// Setting the times is the last step for every file: they say that it is finished.
@@ -492,6 +614,7 @@ pub fn copy(
     copier.folder(from, to, is_volume)?;
     let top = entry_of(&open(from, GENERIC_READ.0, OPEN_EXISTING)?)?;
     copier.contents(from, to, &top)?;
+    copy_root(from, to)?;
     for (path, found, expected) in copier.several.values() {
         ensure!(
             found == expected,
@@ -617,7 +740,7 @@ impl Copier<'_> {
             copied == streams(&target, None, &mut self.buffer)?
         };
         ensure!(same, "The copy is not the same as the original");
-        let same = rights(&source)? == rights(&target)?;
+        let same = rights_in(&source)? == rights_in(&target)?;
         ensure!(same, "The rights of the copy are not the same");
         Ok(())
     }
@@ -722,6 +845,7 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::process::Command;
+    use windows::Win32::Security::{InitializeSecurityDescriptor, SECURITY_DESCRIPTOR};
 
     struct Folder(PathBuf);
 
@@ -794,6 +918,101 @@ mod tests {
         }
     }
 
+    fn text(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    fn let_users_read(path: &Path) {
+        run(
+            "icacls",
+            &[&text(path), "/grant", "*S-1-5-32-545:(OI)(CI)RX"],
+        );
+    }
+
+    /// As setup does it: to the root of the copied Windows, and to a junction that shows the games.
+    #[test]
+    fn rights_go_to_the_folder_or_link_itself() {
+        let f = Folder::new("rights");
+        let (wanted, games) = (f.0.join("wanted"), f.0.join("games"));
+        let (target, link) = (f.0.join("target"), f.0.join("link"));
+        for folder in [&wanted, &games, &target, &target.join("sub")] {
+            fs::create_dir(folder).unwrap();
+        }
+        let_users_read(&wanted);
+        run("cmd", &["/c", "mklink", "/j", &text(&link), &text(&games)]);
+        let now = |path: &Path| rights_of(path).unwrap();
+        let before = (now(&target.join("sub")), now(&games));
+        for target in [&target, &link] {
+            assert_ne!(now(target), now(&wanted));
+            copy_rights(&wanted, target).unwrap();
+            assert_eq!(now(target), now(&wanted));
+        }
+        assert!(now(&target).contains(";;;BU)"), "{}", now(&target));
+        assert_eq!((now(&target.join("sub")), now(&games)), before);
+
+        // The real one, which belongs to Windows and has an integrity label.
+        copy_root(Path::new(r"C:\"), &target).unwrap();
+        set_attributes(&target, 0).unwrap();
+        assert_eq!(attributes_of(&target).unwrap(), 0);
+    }
+
+    /// For frozen drives and folders.
+    #[test]
+    fn a_label_is_copied_and_an_empty_list_is_none() {
+        let f = Folder::new("label");
+        let names = ["plain", "empty", "low", "copy"].map(|name| f.from(name));
+        names.iter().for_each(|path| fs::write(path, "a").unwrap());
+        let [plain, empty, low, copy] = &names;
+        run("icacls", &[&text(low), "/setintegritylevel", "low"]);
+        // What Windows makes of rights without a label.
+        let mut nothing = SECURITY_DESCRIPTOR::default();
+        let nothing = PSECURITY_DESCRIPTOR((&raw mut nothing).cast());
+        let file = open(empty, (READ_CONTROL | WRITE_OWNER).0, OPEN_EXISTING).unwrap();
+        unsafe {
+            InitializeSecurityDescriptor(nothing, 1).unwrap();
+            SetKernelObjectSecurity(raw(&file), LABEL_SECURITY_INFORMATION, nothing).unwrap();
+        }
+        assert_eq!(rights_of(empty).unwrap(), rights_of(plain).unwrap());
+        assert_ne!(rights_of(low).unwrap(), rights_of(plain).unwrap());
+        // From one kind to every other.
+        for from in [plain, low, empty, low, plain] {
+            copy_rights(from, copy).unwrap();
+            assert_eq!(rights_of(copy).unwrap(), rights_of(from).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_folder_itself_keeps_its_rights() {
+        let f = Folder::new("top");
+        let_users_read(&f.from(""));
+        set_attributes(&f.from(""), FILE_ATTRIBUTE_HIDDEN.0).unwrap();
+        fs::write(f.from("a"), "a").unwrap();
+        f.copy(true);
+        let look = |path: &Path| (rights_of(path).unwrap(), attributes_of(path).unwrap());
+        assert_eq!(look(&f.to("")), look(&f.from("")));
+    }
+
+    #[test]
+    fn tells_what_a_copy_lost() {
+        let f = Folder::new("lost");
+        for name in ["same", "rights", "hidden", "missing"] {
+            fs::create_dir(f.from(name)).unwrap();
+        }
+        let (link, target) = (text(&f.from("link")), text(&f.from("same")));
+        run("cmd", &["/c", "mklink", "/j", &link, &target]);
+        f.copy(true);
+        let names = ["same", "rights", "hidden", "missing", "link", "never there"];
+        let find = || differences(&f.from(""), &f.to(""), &names.map(PathBuf::from));
+        assert_eq!(find(), Vec::<String>::new());
+        let_users_read(&f.to("rights"));
+        set_attributes(&f.to("hidden"), FILE_ATTRIBUTE_HIDDEN.0).unwrap();
+        remove(&f.to("missing")).unwrap();
+        remove(&f.to("link")).unwrap();
+        fs::create_dir(f.to("link")).unwrap();
+        let found = find();
+        assert_eq!(found.len(), 4, "{found:#?}");
+    }
+
     #[test]
     fn a_second_run_copies_only_what_changed() {
         let f = Folder::new("second");
@@ -860,6 +1079,8 @@ mod tests {
             fs::write(f.from(name), "old").unwrap();
         }
         let (_, marks) = f.copy(true);
+        // The size stays the same, and the time of a file moves in steps of up to 16 ms.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         fs::write(f.from("b"), "NEW").unwrap();
         fs::write(f.from("later"), "later").unwrap();
         let delete = || delete_marked(&f.from(""), false, &mut &marks[..]).unwrap();

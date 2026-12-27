@@ -179,4 +179,63 @@ If the boot manager cannot start Rewind's disks, it starts the original Windows 
 
 `Status.warning` tells the owner about something that will become a problem, such as a real disk that fills up: GB needed and GB free. The PC still counts as FROZEN or THAWED. When the next start would no longer fit, it becomes `protection: Problem` instead. The window shows the warning below the band, and the tray shows it only to staff wording: "Please tell the staff: this PC needs a check."
 
-The window recognises these texts, so do not change them without the UI: `problem` starting with "The disk is too full.", and setup's refusal containing "A smaller disk fits: --size-gb N". The suggested size will become the smallest sensible one, because the size may count twice after a power cut.
+The window recognises these texts, so do not change them without the UI: `problem` starting with "The disk is too full.", `problem` starting with "The next restart may not be clean. The changes could not be locked in, and there is no room", and setup's refusal containing "A smaller disk fits: --size-gb N". The suggested size will become the smallest sensible one, because the size may count twice after a power cut.
+
+## The original Windows after setup
+
+Customers must not get into the original Windows. Setup changes it only there, after the copy: enabled local accounts without a password get one that the owner chooses, and automatic sign-in is turned off. It must differ from the Rewind password, because a forgotten Rewind password is reset from the original Windows. The sign-in screen there tells staff to restart the PC. The copy stays as the PC was, with no stored password. Setup checks first that the owner can sign in as an administrator, and uninstall puts it back.
+
+## Disk space
+
+Sessions use `VirtualDiskExpandOnMount` = 4 through their own template (`small-N`), layers keep 1. This stays switched off until it has passed on real Windows, together with the watch (20, 12 and 4 GB), the reserve and a way out when Windows cannot start.
+
+## A way out when Windows cannot start
+
+The service sets the next start as a one-time start (`bootsequence`) at each good start. A start that fails uses it up, so the next one shows a text menu for 10 seconds: "Start for customers" and "Original Windows (owner only)". Rule: the one-time start is missing or the same as the default, except for `original`. Write order: remove the one-time start, menu list, default, set the one-time start. A cut in between gives the menu for 10 seconds. If the default is not in the list, Windows marks and starts the first line, so the next clean session is always first. Setting the one-time start first was rejected: after two power cuts it can need room for three full disks. Every fault then ends in a menu, not in a wrong start. Seen working once on Windows 10 with a full disk; `advancedoptions` and `optionsedit` off keep F8 and F10 from opening anything (Windows 10 Pro, Secure Boot on, each key tried once). A key press can stop the countdown, so the marked line is always the customers' entry. Esc opens the firmware settings, so the owner sets a BIOS password. Power cuts and Windows 11 are still to be tested. It is switched on only together with the passwords for the original Windows.
+
+## Power-cut tests
+
+Before each build that goes to the test engineer, run the full power-cut sweep (about 40 seconds): `cargo test -p rewind-core -- --ignored`. The daily run is `cargo test -p rewind-core`.
+
+## Page file
+
+Windows cannot keep it inside the disk it starts from, so it lies on the real disk and is the same file that the original Windows uses. The real disk must have its letter at every start, also at the second start of the same disk (THAWED), but customers must not see it. Its largest size is limited, and the room it can still take counts in the space rule, in `status` and in the disk watch.
+
+## Forgotten password on a PC with the start menu
+
+`rewind original` needs the owner password there. The way back is the button on "Forgot password?": it restarts into the start menu without a password. The owner chooses "Original Windows (owner only)", signs in with its own password and sets a new Rewind password. Not while SAVING, at most once a minute, and only if every account of the original has a password.
+
+## Owner's guide
+
+`docs/owner-guide.md` is the guide for the owner, in plain words. No window that points to it goes to the owner before its "Emergency" part holds a step that has worked in a test on Windows.
+
+## Windows 11 is on hold
+
+On 27 December 2026 the owner decided to skip Windows 11 for now, because most shop PCs run Windows 10. It is not tested, so `setup` refuses it from next13 on, also without `--yes` (which only checks). next12 and older still accept it, so never run their setup on Windows 11. The code for it stays, and everything except setup keeps working on any build. Before the refusal is taken out: the whole test list on a Windows 11 VM.
+
+## Limits for administrator accounts
+
+All shop PCs use administrator accounts.
+
+- An elevated program can hold the command lock, and then every command says that another one is still running. With UAC off, or as the built-in Administrator, every program is elevated. Rewind cannot prevent this: such a program could also stop the service. A restart ends it in FROZEN.
+- A program without elevation cannot open the lock, as long as the service created it first. The service does that before anybody signs in. In the original Windows there is no service, but customers do not use it.
+- Whatever the service creates for others to use needs its rights written down (`crates/rewind/src/win/security.rs`). In next13 the default of SYSTEM shut out elevated administrators: read in the VM, they had only the rights to look and to wait, but Rewind asks for all.
+- Every build is tested in a session with UAC off and as the built-in Administrator.
+
+## A layer that was not closed cleanly
+
+If the power goes after a freeze has answered but before Windows has shut down (13 s and 18 s in the VM, next12), the layer keeps its full size for good and the disk fills up. Decisions of 27 December 2026:
+
+- `closed_cleanly(layer)`: if it answers no, core starts the layer once more, lets it restart by itself, and locks it in after that. An error or "unknown" locks it in as before. Measured in the VM: such a layer shrinks at its next clean stop (2 of 2), and later sessions do not report the old cut. The Windows part is in the source for next13.
+- "Not closed cleanly" means that 1 GB or more at the end of the file is unused. It was right for all 9 files that were saved: 2 MB unused in each of the 4 good ones, more than 39 GB in the 5 readings of bad ones. The mark for an open log in the header is written to `rewind.log` but decides nothing, because it is gone once Windows has opened the layer again.
+- Accepted gap: a bad layer that is nearly full passes as closed. Little space is lost then, but its unclean stop is locked in, and every session reports it.
+- Small sessions (`sessions_grow`) do not change this: only sessions grow with their content, and layers still take their full size.
+- The two fixes for the limit on automatic restarts (safe session set as the default first; going back to THAWED starts the count again) stay in any case.
+- No text may tell the owner to delete games when Rewind's own file is the cause.
+- Every power-cut result includes the size of each layer and the free space. "Clean" means also: no layer at its full size, and the free space is back.
+- Never attach a locked layer for writing. It can break every layer built on it.
+- The program lies inside each layer, and the session that locks a layer in still runs the version before it. So the first freeze after an update of Rewind is finished by the old version, without the fixes of the new one. Test results for a freeze count only from the second freeze after an update, or after a new setup.
+
+## Priority from 27 December 2026
+
+The owner wants careful testing before the first shop PC, without a deadline. Faults come before features. `docs/release-checklist.md` holds the rules, the tests with the number of runs, and the open faults. It decides when Rewind may go on a shop PC.

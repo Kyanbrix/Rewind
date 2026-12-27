@@ -1,14 +1,23 @@
 //! Reads where a child disk looks for its parent. The Windows boot manager only finds a parent in
 //! the same folder, and starts another Windows without a message if it is anywhere else.
+//! Also changes the signature in a disk that is closed, and finds out how much of a file is in use.
 
 use anyhow::{Context, Result, bail, ensure};
 use rewind_core::store::parent_beside;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 
 const REGION_TABLE: u64 = 192 * 1024;
 const METADATA: [u8; 16] = [
     0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b, 0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f, 0x88, 0x6e,
 ];
+const BLOCKS: [u8; 16] = [
+    0x66, 0x77, 0xc2, 0x2d, 0x23, 0xf6, 0x00, 0x42, 0x9d, 0x64, 0x11, 0x5e, 0x9b, 0xfd, 0x4a, 0x08,
+];
+/// There are two, and the one with the higher number counts.
+const HEADERS: [u64; 2] = [64 * 1024, 128 * 1024];
+/// Where an MBR keeps the signature of its disk.
+pub const SIGNATURE: Range<usize> = 0x1b8..0x1bc;
 const PARENT_LOCATOR: [u8; 16] = [
     0x2d, 0x5f, 0xd3, 0xa8, 0x0b, 0xb3, 0x4d, 0x45, 0xab, 0xf7, 0xd3, 0xd8, 0x48, 0x34, 0xab, 0x0c,
 ];
@@ -25,11 +34,82 @@ pub fn check_parent(disk: &mut (impl Read + Seek), parent: &str) -> Result<()> {
     Ok(())
 }
 
-fn relative_parent(disk: &mut (impl Read + Seek)) -> Result<String> {
+/// Changes the signature in the first sector. The sector must be in this file and not only in its
+/// parent, which is certain once the signature was changed through Windows.
+pub fn replace_signature(disk: &mut (impl Read + Write + Seek), from: u32, to: u32) -> Result<()> {
+    // Windows would write the changes in the log again, over this one.
+    ensure!(!has_open_log(disk)?, "The disk was not closed properly");
+
+    let blocks = region(disk, &BLOCKS)?;
+    let block = u64_at(&read(disk, blocks, 8)?, 0)?;
+    ensure!(
+        matches!(block & 7, 6 | 7),
+        "The first sector is not in this file"
+    );
+    // The place is in MB, from bit 20 on.
+    let start = block >> 20 << 20;
+    let sector = read(disk, start, 512)?;
+    ensure!(
+        sector[510..] == [0x55, 0xaa] && u32_at(&sector, SIGNATURE.start)? == from,
+        "The first sector is not the expected one"
+    );
+    let at = start + SIGNATURE.start as u64;
+    disk.seek(SeekFrom::Start(at))?;
+    disk.write_all(&to.to_le_bytes())?;
+    disk.flush()?;
+    ensure!(u32_at(&read(disk, at, 4)?, 0)? == to, "It was not written");
+    Ok(())
+}
+
+/// Whether the newest header names a log. Not after anything has opened the disk again.
+pub fn has_open_log(disk: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut newest = None;
+    for at in HEADERS {
+        let header = read(disk, at, 80)?;
+        let number = u64_at(&header, 8)?;
+        if header.starts_with(b"head") && newest.as_ref().is_none_or(|(n, _)| number > *n) {
+            newest = Some((number, header));
+        }
+    }
+    let (_, header) = newest.context("This is not a virtual disk")?;
+    Ok(header[48..64] != [0; 16])
+}
+
+/// Windows gives back the unused end of a file only when it closes the disk it runs from. Then a few
+/// MB are left: 2 in the VM, and 39786 after a power cut.
+pub const MUCH: u64 = 1 << 30;
+
+/// How many bytes at the end of a file of `size` bytes hold nothing, up to one block too many.
+pub fn unused_end(disk: &mut (impl Read + Seek), size: u64) -> Result<u64> {
+    let (start, length) = region_and_size(disk, &BLOCKS)?;
+    ensure!(length <= 64 << 20, "The disk is damaged");
+    let table = read(disk, start, length as usize)?;
+    let last = table
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|entry| u64::from_le_bytes(*entry))
+        .filter(|entry| matches!(entry & 7, 6 | 7))
+        .map(|entry| entry >> 20 << 20)
+        .max()
+        .unwrap_or(0);
+    Ok(size.saturating_sub(last.max(start + u64::from(length))))
+}
+
+/// Where a part of the file starts.
+fn region(disk: &mut (impl Read + Seek), id: &[u8]) -> Result<u64> {
+    Ok(region_and_size(disk, id)?.0)
+}
+
+fn region_and_size(disk: &mut (impl Read + Seek), id: &[u8]) -> Result<(u64, u32)> {
     let regions = read(disk, REGION_TABLE, TABLE)?;
     ensure!(regions.starts_with(b"regi"), "This is not a virtual disk");
-    let region = entry(&regions, 16, u32_at(&regions, 8)?, &METADATA)?;
-    let start = u64::from_le_bytes(region[16..24].try_into()?);
+    let entry = entry(&regions, 16, u32_at(&regions, 8)?, id)?;
+    Ok((u64_at(entry, 16)?, u32_at(entry, 24)?))
+}
+
+fn relative_parent(disk: &mut (impl Read + Seek)) -> Result<String> {
+    let start = region(disk, &METADATA)?;
     let table = read(disk, start, TABLE)?;
     ensure!(table.starts_with(b"metadata"), "The disk is damaged");
     let count = u32::from(u16_at(&table, 10)?);
@@ -81,6 +161,11 @@ fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
     let part = bytes.get(at..at + 4).context("The disk is damaged")?;
     Ok(u32::from_le_bytes(part.try_into()?))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64> {
+    let part = bytes.get(at..at + 8).context("The disk is damaged")?;
+    Ok(u64::from_le_bytes(part.try_into()?))
 }
 
 #[cfg(test)]
@@ -165,6 +250,77 @@ mod tests {
             let mut bad = good.clone();
             bad[at] = 0xff;
             fails(&bad);
+        }
+    }
+
+    /// A closed disk with an MBR. `headers` are the numbers of both, and whether they name a log.
+    fn closed(headers: [(u64, bool); 2], state: u64) -> Vec<u8> {
+        let mut disk = vec![0; 3 * START];
+        let mut put = |at: usize, bytes: &[u8]| disk[at..at + bytes.len()].copy_from_slice(bytes);
+        for (at, (number, has_log)) in HEADERS.into_iter().zip(headers) {
+            put(at as usize, b"head");
+            put(at as usize + 8, &number.to_le_bytes());
+            put(at as usize + 48, &[u8::from(has_log); 16]);
+        }
+        let regions = REGION_TABLE as usize;
+        put(regions, b"regi");
+        put(regions + 8, &1u32.to_le_bytes());
+        put(regions + 16, &BLOCKS);
+        put(regions + 32, &(START as u64).to_le_bytes());
+        put(regions + 40, &(1u32 << 20).to_le_bytes());
+        put(START, &(2 << 20 | state).to_le_bytes());
+        put(2 * START + SIGNATURE.start, &7u32.to_le_bytes());
+        put(2 * START + 510, &[0x55, 0xaa]);
+        disk
+    }
+
+    #[test]
+    fn finds_what_a_file_does_not_use() {
+        let unused = |disk: &[u8], size: u64| unused_end(&mut Cursor::new(disk), size << 20);
+        let mut disk = closed([(5, false), (4, false)], 7);
+        // One block, in the third MB.
+        assert_eq!(unused(&disk, 3).unwrap(), 1 << 20);
+        assert_eq!(unused(&disk, 40 << 10).unwrap(), ((40 << 10) - 2) << 20);
+        // A later block counts, wherever it is in the table. A place without data in it does not.
+        disk[START + 800..][..8].copy_from_slice(&(9u64 << 20 | 6).to_le_bytes());
+        disk[START + 808..][..8].copy_from_slice(&(20u64 << 20 | 3).to_le_bytes());
+        assert_eq!(unused(&disk, 30).unwrap(), 21 << 20);
+        assert_eq!(unused(&disk, 5).unwrap(), 0);
+        assert!(unused(&disk[..START + 100], 30).is_err());
+        assert!(unused(&[0xff; 3 * START], 30).is_err());
+    }
+
+    #[test]
+    fn only_the_signature_changes() {
+        for (headers, state) in [([(5, false), (4, true)], 7), ([(8, true), (9, false)], 6)] {
+            let before = closed(headers, state);
+            let mut disk = Cursor::new(before.clone());
+            replace_signature(&mut disk, 7, !7).unwrap();
+            let after = disk.into_inner();
+            let changed: Vec<_> = (0..before.len())
+                .filter(|&i| before[i] != after[i])
+                .collect();
+            let place = 2 * START + SIGNATURE.start;
+            assert_eq!(changed, [place, place + 1, place + 2, place + 3]);
+        }
+    }
+
+    #[test]
+    fn a_disk_that_is_not_as_expected_stays_as_it_is() {
+        let good = [(5, false), (4, false)];
+        for (disk, from) in [
+            (closed(good, 7), 8),
+            // Only in the parent.
+            (closed(good, 0), 7),
+            // The newer header names a log.
+            (closed([(5, true), (4, false)], 7), 7),
+            (closed(good, 7)[..2 * START].to_vec(), 7),
+            (vec![0; 3 * START], 7),
+            (vec![0xff; 3 * START], 7),
+        ] {
+            let mut file = Cursor::new(disk.clone());
+            assert!(replace_signature(&mut file, from, 1).is_err());
+            assert!(file.into_inner() == disk);
         }
     }
 }

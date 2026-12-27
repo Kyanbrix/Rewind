@@ -1,6 +1,7 @@
 //! The local pipe that lets a standard account run owner commands through the service.
 
 use super::execute;
+use super::security::with_rights;
 use crate::password::Caller;
 use crate::wire::{self, ANSWER_LIMIT, REQUEST_SIZE, Request};
 use anyhow::{Context, Result, bail};
@@ -14,13 +15,9 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, S_OK, WAIT_OBJECT_0,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_KERNEL_OBJECT,
-};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    WinLocalSystemSid,
+    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
@@ -170,42 +167,29 @@ fn spawn(work: impl FnOnce() + Send + 'static) {
 }
 
 fn listen(first: bool) -> Result<Pipe> {
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            RIGHTS,
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )
-    }?;
-    let security = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: false.into(),
-    };
     let mut flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    let handle = unsafe {
-        CreateNamedPipeW(
-            NAME,
-            flags,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            INSTANCES,
-            ANSWER_LIMIT as u32,
-            REQUEST_SIZE as u32,
-            0,
-            Some(&security),
-        )
-    };
-    let error = Error::from_thread();
-    unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    if handle.is_invalid() {
-        return Err(error).context("Could not create the pipe");
-    }
-    Pipe::new(handle)
+    let handle = with_rights(RIGHTS, |security| {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                NAME,
+                flags,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                INSTANCES,
+                ANSWER_LIMIT as u32,
+                REQUEST_SIZE as u32,
+                0,
+                Some(security),
+            )
+        };
+        if handle.is_invalid() {
+            return Err(Error::from_thread());
+        }
+        Ok(handle)
+    })?;
+    Pipe::new(handle.context("Could not create the pipe")?)
 }
 
 fn answer_all(pipe: &Pipe, gate: &Gate) {
@@ -300,9 +284,8 @@ fn connect() -> Result<Pipe> {
         match opened {
             Ok(handle) => {
                 let pipe = Pipe::new(handle)?;
-                unsafe {
-                    SetNamedPipeHandleState(pipe.raw(), Some(&PIPE_READMODE_MESSAGE), None, None)
-                }?;
+                let mut mode = PIPE_READMODE_MESSAGE;
+                unsafe { SetNamedPipeHandleState(pipe.raw(), Some(&raw mut mode), None, None) }?;
                 return Ok(pipe);
             }
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {

@@ -37,6 +37,11 @@ pub enum Command {
         /// Another drive in this PC to freeze too, such as D
         #[arg(long, value_name = "DRIVE", value_parser = letter)]
         freeze_drive: Vec<char>,
+        /// An administrator of this Windows, to check that you can sign in to it later. With
+        /// --password-stdin: line 1 is the Rewind password, line 2 the new password for accounts
+        /// without one, line 3 the present password of this administrator
+        #[arg(long, value_name = "NAME")]
+        check_account: Option<String>,
         /// Really do it. Without this, only the checks run
         #[arg(long)]
         yes: bool,
@@ -53,12 +58,18 @@ pub enum Command {
     Repair,
     /// Start the original Windows once, for repair or uninstall
     Original,
+    /// Restart into the boot menu, which also has the original Windows. For a forgotten password
+    Menu,
     /// Remove Rewind and restore the original boot settings
     Uninstall {
         /// Really do it
         #[arg(long)]
         yes: bool,
     },
+    /// Show what setup needs to know about the accounts of this Windows, as JSON
+    Accounts,
+    /// Restart the original Windows into Rewind
+    Restart,
     /// Check, change or reset the owner password
     #[command(subcommand)]
     Password(PasswordAction),
@@ -100,6 +111,9 @@ impl From<Setting> for DriveMode {
 }
 
 pub const DRIVES: bool = cfg!(feature = "drives");
+/// Passwords for the original Windows, and a menu after a start that failed. Only together, because
+/// the menu lets anyone start the original Windows.
+pub const WAY_OUT: bool = cfg!(feature = "way-out");
 
 /// Refuses what this build cannot do safely yet.
 pub fn check_ready(command: &Command) -> anyhow::Result<()> {
@@ -139,7 +153,9 @@ pub fn status_text(s: &Status) -> String {
         Protection::NotInstalled => "Rewind is not set up on this PC",
         Protection::Frozen => "Frozen: the next restart is clean",
         Protection::Thawed => "Thawed: changes are being kept",
-        Protection::Finishing => "Finishing: the PC restarts by itself",
+        Protection::Finishing => {
+            "Finishing: this can take a few minutes, then the PC restarts by itself. Do not switch it off"
+        }
         Protection::Original => "This is the original Windows, outside Rewind",
         Protection::Problem => "There is a problem",
     };
@@ -221,9 +237,20 @@ mod tests {
                 size_gb: 100,
                 keep_outside: vec!["Games".into(), "Riot".into()],
                 freeze_drive: vec!['D'],
+                check_account: None,
                 yes: true
             }
         );
+    }
+
+    #[test]
+    fn a_name_can_start_with_a_dash() {
+        let Command::Setup { check_account, .. } =
+            parse("rewind setup --check-account=-x --yes").command
+        else {
+            panic!()
+        };
+        assert_eq!(check_account.as_deref(), Some("-x"));
     }
 
     #[test]

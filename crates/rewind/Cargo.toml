@@ -6,6 +6,8 @@ edition.workspace = true
 [features]
 # Freezing other drives. Off until it has been tested on real Windows.
 drives = []
+# Passwords for the original Windows, and the boot menu. Off until both have been tested there.
+way-out = []
 
 [dependencies]
 rewind-core.workspace = true
@@ -23,13 +25,16 @@ windows-service = "0.8"
 winreg = "0.56"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Vhd",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

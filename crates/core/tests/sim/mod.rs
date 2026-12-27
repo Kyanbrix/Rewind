@@ -4,18 +4,22 @@
 #![allow(dead_code)] // Each test file uses a part of it.
 
 use anyhow::{Result, bail};
-use rewind_core::engine;
-use rewind_core::platform::Platform;
-use rewind_core::status::Outcome;
+use rewind_core::platform::{CannotLock, NoWayBack, Platform};
+use rewind_core::status::{Outcome, Protection, Service};
 use rewind_core::store::{Paths, parent_beside};
 use rewind_core::types::{
     BootTarget, Booted, DiskId, DriveFacts, FolderFacts, LayerId, Mode, Place, PlaceFacts, PlaceId,
     Session, Stage, State, Target,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use rewind_core::{engine, state};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 pub type Content = BTreeSet<u32>;
+pub type Fingerprint = (u64, u64);
 
 pub const GB: u64 = 1 << 30;
 
@@ -105,6 +109,16 @@ struct SessionDisk {
     folders: Folders,
 }
 
+/// What Windows says about a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Right,
+    /// As in a build without this question.
+    Yes,
+    No,
+    Error,
+}
+
 /// Where the PC came to rest: with changes being kept or not, and what is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rest {
@@ -120,17 +134,34 @@ pub type Command = fn(&mut dyn Platform, bool) -> Result<Outcome>;
 pub struct Sim {
     layers: BTreeMap<LayerId, LayerDisk>,
     templates: BTreeMap<LayerId, Link>,
+    /// The slow part of `create_template`: the templates that sessions are copied from.
+    small: BTreeMap<LayerId, Link>,
     sessions: BTreeMap<u8, SessionDisk>,
     pub state: State,
     default: BootTarget,
     maintenance_entry: Option<LayerId>,
+    /// Whether `set_default` also writes the one-time start and the menu. Today it does not.
+    has_menu: bool,
+    /// The next start goes here without a menu. Any start uses it up, also one that fails.
+    once: Option<BootTarget>,
+    /// Comes when there is no one-time start.
+    menu: Vec<BootTarget>,
+    /// What starts from the menu when its first line is not the default. A bit for each time, and
+    /// 1 is the first line.
+    pub choices: u32,
+    /// A locked layer was started, which the menu never offers. The disks made from it are broken.
+    started_locked: bool,
     pub booted: Booted,
+    /// What the service has noted in this start.
+    pub service: Service,
     clean_start: bool,
     /// Operations that still succeed before the power goes. `None` means no cut is planned.
     pub fuse: Option<usize>,
     on: bool,
     rebooting: bool,
     pub ops: usize,
+    /// The PC as a power cut before each operation would leave it.
+    cuts: Option<Vec<Sim>>,
     /// The boot menu ignores `set_default`.
     pub stuck_default: bool,
     /// Nobody shuts the PC down. The plug is pulled before every start that Rewind did not ask for.
@@ -138,6 +169,14 @@ pub struct Sim {
     /// Disks at their full size. The disk that Windows runs from grows to it, and only a normal
     /// shutdown shrinks it again.
     full: Vec<Booted>,
+    /// Every start since a test cleared this.
+    pub started: Vec<Booted>,
+    /// Layers that were locked in at their full size. They keep it for good.
+    pub locked_large: BTreeSet<LayerId>,
+    pub closed_cleanly: Answer,
+    /// Sessions, or layers, run a version that does not know `State::close_tries`.
+    pub old_sessions: bool,
+    pub old_layers: bool,
     pub places: BTreeMap<String, SimPlace>,
     /// Copies of folders on C:, and whether they are complete.
     pub copies: BTreeMap<PlaceId, (Content, bool)>,
@@ -158,6 +197,10 @@ pub struct Sim {
     /// The owner must be told about exactly these places.
     pub expected_problems: Vec<String>,
     pub refresh_fails: bool,
+    /// The thawed layer is damaged.
+    pub cannot_lock: bool,
+    /// The thawed layer has no room to start again.
+    pub no_room: bool,
     /// Whether long work goes on after a start.
     pub worker: bool,
 }
@@ -200,19 +243,32 @@ impl Sim {
             )]
             .into(),
             templates: [(0, link)].into(),
+            small: [(0, link)].into(),
             sessions: [(0, session.clone()), (1, session)].into(),
             state: State::installed(),
             default: BootTarget::Session(Session::A),
             maintenance_entry: None,
+            has_menu: false,
+            once: None,
+            menu: vec![],
+            choices: 0,
+            started_locked: false,
             booted: Booted::Original,
+            service: Service::Working,
             clean_start: true,
             fuse: None,
             on: false,
             rebooting: false,
             ops: 0,
+            cuts: None,
             stuck_default: false,
             plug_pulled: false,
             full: vec![],
+            started: vec![],
+            locked_large: BTreeSet::new(),
+            closed_cleanly: Answer::Right,
+            old_sessions: false,
+            old_layers: false,
             places: BTreeMap::new(),
             copies: BTreeMap::new(),
             kept: BTreeMap::new(),
@@ -225,6 +281,8 @@ impl Sim {
             strays: vec![],
             expected_problems: vec![],
             refresh_fails: false,
+            cannot_lock: false,
+            no_room: false,
             worker: true,
         };
         assert_eq!(
@@ -647,6 +705,7 @@ impl Sim {
 
     fn has_children(&self, id: LayerId) -> bool {
         self.templates.contains_key(&id)
+            || self.small.contains_key(&id)
             || self.sessions.values().any(|s| s.link.layer == id)
             || self
                 .layers
@@ -688,6 +747,7 @@ impl Sim {
             self.full.retain(|disk| *disk != self.booted);
         }
         (self.on, self.rebooting) = (true, false);
+        self.service = Service::Working;
         self.clean_start = true;
         self.booted = match target {
             BootTarget::Original => Booted::Original,
@@ -705,18 +765,16 @@ impl Sim {
                 Booted::Session(s)
             }
         };
+        self.started.push(self.booted);
         if self.booted != Booted::Original && !self.full.contains(&self.booted) {
             self.full.push(self.booted);
         }
-        // Accepted: a cut after discard, another in the session after it, and a third at its automatic
-        // restart. The dropped layer cannot be deleted before that restart.
-        let kept = self.state.chain(self.state.layer());
-        let dropped = |disk: &Booted| matches!(disk, Booted::Layer(id) if !kept.contains(id));
-        let full = self.full.iter();
-        let full: Vec<_> = full
-            .filter(|disk| self.state.used_boots == 0 || !dropped(disk))
-            .collect();
-        assert!(full.len() <= 2, "no space for {full:?}, {:?}", self.state);
+        assert!(
+            self.at_most_two_full(),
+            "no space for {:?}, {:?}",
+            self.full,
+            self.state
+        );
         if self.early_program && self.booted != Booted::Original {
             for folder in self.on_c().values_mut() {
                 if folder.shown == OnC::Nothing {
@@ -732,17 +790,67 @@ impl Sim {
         }
     }
 
+    fn at_most_two_full(&self) -> bool {
+        // Accepted: a cut after discard, another in the session after it, and a third at its automatic
+        // restart. The dropped layer cannot be deleted before that restart.
+        let kept = self.state.chain(self.state.layer());
+        let dropped = |disk: &Booted| matches!(disk, Booted::Layer(id) if !kept.contains(id));
+        let full = self.full.iter();
+        full.filter(|disk| self.state.used_boots == 0 || !dropped(disk))
+            .count()
+            <= 2
+    }
+
+    fn has_room_for(&self, target: BootTarget) -> bool {
+        let mut sim = self.clone();
+        let next = match target {
+            BootTarget::Original => return true,
+            BootTarget::Layer(id) => Booted::Layer(id),
+            BootTarget::Session(s) => Booted::Session(s),
+        };
+        // As in `power_on`.
+        if sim.on && (sim.rebooting || !sim.plug_pulled) {
+            sim.full.retain(|disk| *disk != sim.booted);
+        }
+        if !sim.full.contains(&next) {
+            sim.full.push(next);
+        }
+        sim.at_most_two_full()
+    }
+
     /// Starts from the default until no automatic restart follows. `None` if the power was cut.
     pub fn start(&mut self) -> Option<Rest> {
         for _ in 0..=8 {
-            self.check_bootable(self.default);
-            self.power_on(self.default);
+            let target = self.next_start();
+            self.check_bootable(target);
+            if self.has_menu && !self.has_room_for(target) {
+                // Somebody chose different lines after two cuts, which leaves three full disks. That
+                // start fails, and the owner has to repair.
+                let always_the_same = [0, !0].contains(&self.choices);
+                assert!(
+                    !always_the_same,
+                    "no room to start {target:?}: {:?}",
+                    self.full
+                );
+                self.start_from_menu(BootTarget::Original);
+                if engine::repair(self, false).is_err() {
+                    assert!(!self.on, "the repair failed");
+                    return None;
+                }
+                continue;
+            }
+            self.power_on(target);
             let result = engine::on_boot(self);
             if !self.on {
                 return None;
             }
             let outcome = result.expect("on_boot failed");
             assert_eq!(outcome.will_restart, self.rebooting);
+            self.service = match outcome.will_restart {
+                true => Service::Restarting,
+                false => Service::Done,
+            };
+            self.check_shown_state();
             if !self.rebooting {
                 let (message, expected) = (&outcome.message, &self.expected_problems);
                 assert_eq!(outcome.ok, expected.is_empty(), "{message}");
@@ -751,6 +859,10 @@ impl Sim {
                     "{message}"
                 );
                 assert!(self.clean_start, "came to rest in a used session");
+                if matches!(self.booted, Booted::Session(_)) && !self.stuck_default {
+                    let shown = engine::protection(&self.state, self.booted, self.service);
+                    assert_eq!(shown, (Protection::Frozen, None));
+                }
                 self.touch();
                 let full = &self.full;
                 let others = full.iter().any(|disk| *disk != self.booted);
@@ -769,8 +881,211 @@ impl Sim {
         panic!("automatic reboot loop");
     }
 
+    /// A start in which Rewind can neither lock in the layer nor go back to it. The service tries
+    /// 7 times. False if the power was cut.
+    pub fn start_without_way_back(&mut self) -> bool {
+        assert!(matches!(self.state.mode, Mode::Commit(_)));
+        loop {
+            let target = self.next_start();
+            self.check_bootable(target);
+            self.power_on(target);
+            let closing = match self.booted {
+                Booted::Session(_) if state::may_close(&self.state) => {
+                    !self.closed_cleanly(self.state.layer()).unwrap()
+                }
+                booted => matches!(booted, Booted::Layer(_)),
+            };
+            if !closing {
+                break;
+            }
+            let result = engine::on_boot(self);
+            if !self.on {
+                return false;
+            }
+            assert!(result.unwrap().will_restart);
+        }
+        let (state, default) = (self.state.clone(), self.default);
+        assert!(matches!(default, BootTarget::Session(_)), "{default:?}");
+        for _ in 0..7 {
+            let result = engine::on_boot(self);
+            assert_eq!((&self.state, self.default), (&state, default));
+            assert!(!self.rebooting);
+            if !self.on {
+                return false;
+            }
+            check_no_way_back(&result.unwrap_err());
+        }
+        self.touch();
+        true
+    }
+
+    fn next_start(&mut self) -> BootTarget {
+        if let Some(once) = self.once.take() {
+            return once;
+        }
+        match self.menu.first() {
+            Some(first) if *first != self.default => {
+                let choose_first = self.choices & 1 == 1;
+                self.choices = self.choices.rotate_right(1);
+                if choose_first { *first } else { self.default }
+            }
+            _ => self.default,
+        }
+    }
+
+    fn as_known_here(&self, state: &State) -> State {
+        let mut state = state.clone();
+        let old = match self.booted {
+            Booted::Session(_) => self.old_sessions,
+            Booted::Layer(_) => self.old_layers,
+            Booted::Original => false,
+        };
+        if old {
+            state.close_tries = 0;
+        }
+        state
+    }
+
+    pub fn pull_the_plug(&mut self) {
+        self.on = false;
+    }
+
+    /// The next start fails, or Windows Update uses it for itself.
+    pub fn lose_one_time_start(&mut self) {
+        self.once = None;
+    }
+
+    /// As setup leaves it once the menu is in use.
+    pub fn with_menu(mut self, choices: u32) -> Self {
+        (self.has_menu, self.choices) = (true, choices);
+        self.once = Some(self.default);
+        self.menu = vec![self.default, BootTarget::Original];
+        self
+    }
+
+    /// What Windows Update can make of the default and the menu. Somebody then chooses the Windows
+    /// for customers, which is always one of the lines.
+    pub fn changed_by_windows(&self) -> Vec<Sim> {
+        let ours = *(self.menu.iter())
+            .find(|line| **line != BootTarget::Original)
+            .unwrap();
+        let mut changed = vec![];
+        for default in [BootTarget::Original, ours, self.default] {
+            for menu in [[ours, BootTarget::Original], [BootTarget::Original, ours]] {
+                let mut sim = self.clone();
+                (sim.default, sim.menu, sim.once) = (default, menu.into(), Some(ours));
+                changed.push(sim);
+            }
+        }
+        changed
+    }
+
+    /// Whatever the boot manager can start has to be there, and must not be a locked layer.
+    fn check_boot_store(&self) {
+        if self.has_menu && !self.started_locked {
+            for target in self.menu.iter().chain(&self.once).chain([&self.default]) {
+                self.check_bootable(*target);
+            }
+        }
+    }
+
+    /// FROZEN promises that this session goes on and that the next clean one is there.
+    fn check_shown_state(&self) {
+        let Booted::Session(running) = self.booted else {
+            return;
+        };
+        let (shown, _) = engine::protection(&self.state, self.booted, self.service);
+        if shown == Protection::Frozen {
+            assert_eq!(self.service, Service::Done, "FROZEN too early");
+            let next = &self.sessions[&key(self.state.fresh)];
+            let clean = running != self.state.fresh && !next.used && !next.dirty;
+            let layer = self.state.layer();
+            assert!(clean && next.link.layer == layer, "FROZEN, but not ready");
+        }
+        if self.service == Service::Restarting {
+            assert_eq!(shown, Protection::Finishing);
+        }
+    }
+
+    /// While the PC is in use, the next start shows no menu and is not a used session.
+    fn check_next_start(&self, context: &str) {
+        if !self.has_menu || self.stuck_default {
+            return;
+        }
+        let next = self.default;
+        assert_eq!((self.once, self.menu[0]), (Some(next), next), "{context}");
+        if let BootTarget::Session(s) = next {
+            assert!(
+                !self.sessions[&key(s)].used,
+                "{context}: starts a used session"
+            );
+        }
+    }
+
+    /// The plain template and the small one.
+    pub fn has_templates(&self, layer: LayerId) -> (bool, bool) {
+        let has = |templates: &BTreeMap<_, _>| templates.contains_key(&layer);
+        (has(&self.templates), has(&self.small))
+    }
+
+    pub fn lose_session(&mut self, session: Session) {
+        self.sessions.remove(&key(session));
+    }
+
+    pub fn starts_original(&self) -> bool {
+        self.default == BootTarget::Original
+    }
+
     pub fn start_from_menu(&mut self, target: BootTarget) {
+        self.once = None;
+        self.started_locked |= matches!(target, BootTarget::Layer(id) if self.has_children(id));
         self.power_on(target);
+    }
+
+    /// What `rewind menu` starts by itself, or `None` if it refuses. The same as `check_menu` in
+    /// crates/rewind/src/checks.rs.
+    pub fn menu_starts(&self) -> Option<BootTarget> {
+        let state = &self.state;
+        match (state.mode, self.booted) {
+            (Mode::Maintenance(n), Booted::Session(_)) => Some(BootTarget::Layer(n)),
+            (Mode::Maintenance(n), Booted::Layer(id)) if id == n => Some(BootTarget::Layer(n)),
+            (Mode::Frozen(n), Booted::Session(s))
+                if s != state.fresh
+                    && state.session_layer == n
+                    // A dropped layer can still have its full size. With the running session and the
+                    // next one, that would be three.
+                    && state.layers.len() == state.chain(n).len() =>
+            {
+                Some(BootTarget::Session(state.fresh))
+            }
+            _ => None,
+        }
+    }
+
+    /// `rewind menu`. It is not in the engine, because it changes only the boot store.
+    pub fn restart_into_menu(&mut self) -> Result<()> {
+        let next = self.menu_starts().expect("refused");
+        self.set_default(next)?;
+        self.operation()?;
+        self.once = None;
+        self.reboot()
+    }
+
+    /// Whether the next start shows the menu, and what starts if nobody chooses.
+    pub fn next_without_a_choice(&self) -> (bool, BootTarget) {
+        if let Some(once) = self.once {
+            return (false, once);
+        }
+        let default = self.default;
+        assert_eq!(self.menu, [default, BootTarget::Original]);
+        (true, default)
+    }
+
+    /// The boot rules stopped with an error where the power would have gone. Windows goes on.
+    pub fn service_failed(&self) -> Sim {
+        let mut sim = self.clone();
+        (sim.on, sim.service) = (true, Service::Working);
+        sim
     }
 
     /// Runs an owner command. False if the power was cut before it finished.
@@ -804,7 +1119,34 @@ impl Sim {
         }
     }
 
+    /// Equal for equal PCs, whatever happened before.
+    pub fn fingerprint(&self) -> Fingerprint {
+        struct Hash(DefaultHasher, DefaultHasher);
+        impl std::fmt::Write for Hash {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                self.1.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let mut sim = self.clone();
+        (sim.fuse, sim.ops, sim.cuts) = (None, 0, None);
+        sim.started.clear();
+        let mut hash = Hash(DefaultHasher::new(), DefaultHasher::new());
+        hash.1.write_u8(1);
+        write!(hash, "{sim:?}").unwrap();
+        (hash.0.finish(), hash.1.finish())
+    }
+
     fn operation(&mut self) -> Result<()> {
+        if let Some(mut cuts) = self.cuts.take() {
+            if self.on {
+                let mut cut = self.clone();
+                (cut.on, cut.fuse) = (false, None);
+                cuts.push(cut);
+            }
+            self.cuts = Some(cuts);
+        }
         if self.fuse == Some(0) {
             self.on = false;
         }
@@ -815,6 +1157,8 @@ impl Sim {
             !self.rebooting,
             "an operation after the reboot was requested"
         );
+        self.check_boot_store();
+        self.check_shown_state();
         self.fuse = self.fuse.map(|left| left - 1);
         self.ops += 1;
         self.touch();
@@ -827,11 +1171,11 @@ impl Platform for Sim {
         Ok(self.booted)
     }
     fn load_state(&self) -> Result<State> {
-        Ok(self.state.clone())
+        Ok(self.as_known_here(&self.state))
     }
     fn save_state(&mut self, state: &State) -> Result<()> {
         self.operation()?;
-        self.state = state.clone();
+        self.state = self.as_known_here(state);
         Ok(())
     }
     fn session_used(&self) -> Result<bool> {
@@ -859,7 +1203,7 @@ impl Platform for Sim {
             "refreshed the running session"
         );
         let link = *self
-            .templates
+            .small
             .get(&layer)
             .unwrap_or_else(|| panic!("no template {layer}"));
         self.check_link(link, "template");
@@ -884,10 +1228,54 @@ impl Platform for Sim {
             !self.open_layers().contains(&layer),
             "template of open layer {layer}"
         );
+        let again = self.has_children(layer);
         let version = self.layers[&layer].version;
         self.templates.insert(layer, Link { layer, version });
-        // Not covered: a layer that was cut off and then locked in may stay full for good.
-        self.full.retain(|disk| *disk != Booted::Layer(layer));
+        // This part can take minutes, and only here it turns out that the layer is damaged.
+        self.operation()?;
+        if self.cannot_lock {
+            bail!(CannotLock(
+                "There are errors in its files. Make 90 GB of room.".into()
+            ));
+        }
+        self.small.insert(layer, Link { layer, version });
+        if self.full.contains(&Booted::Layer(layer)) {
+            // Repair does not start it once more, and a cut there can leave the template.
+            let tried = !state::may_close(&self.as_known_here(&self.state))
+                || self.booted == Booted::Original
+                || again;
+            assert!(
+                tried || matches!(self.closed_cleanly, Answer::Yes | Answer::Error),
+                "locked in layer {layer} at its full size at once"
+            );
+            // There is still room for two more, but every thaw and freeze needs it too.
+            self.full.retain(|disk| *disk != Booted::Layer(layer));
+            self.locked_large.insert(layer);
+        }
+        Ok(())
+    }
+    fn closed_cleanly(&self, layer: LayerId) -> Result<bool> {
+        assert!(matches!(self.booted, Booted::Session(_)));
+        assert_eq!(self.state.mode, Mode::Commit(layer));
+        let closed = match self.closed_cleanly {
+            Answer::Right => !self.full.contains(&Booted::Layer(layer)),
+            Answer::Yes => true,
+            Answer::No => false,
+            Answer::Error => bail!("cannot read the file"),
+        };
+        Ok(closed || self.has_children(layer))
+    }
+    fn unlock_layer(&mut self, layer: LayerId) -> Result<()> {
+        self.operation()?;
+        self.templates.remove(&layer);
+        self.small.remove(&layer);
+        assert!(
+            !self.has_children(layer),
+            "unlocked layer {layer} under its children"
+        );
+        if self.no_room {
+            bail!("There is no room to go back. Make 40 GB of room.");
+        }
         Ok(())
     }
     fn create_layer(&mut self, layer: LayerId, parent: LayerId) -> Result<()> {
@@ -923,6 +1311,7 @@ impl Platform for Sim {
             "deleted open layer {layer}"
         );
         self.templates.remove(&layer);
+        self.small.remove(&layer);
         self.full.retain(|disk| *disk != Booted::Layer(layer));
         assert!(
             !self.has_children(layer),
@@ -938,12 +1327,24 @@ impl Platform for Sim {
     }
     fn set_default(&mut self, target: BootTarget) -> Result<()> {
         self.operation()?;
+        if let BootTarget::Session(s) = target
+            && !self.sessions.contains_key(&key(s))
+        {
+            bail!("session {s:?} is missing");
+        }
         self.check_bootable(target);
         let saved_first = match target {
             BootTarget::Session(s) => {
-                self.state.fresh == s && !matches!(self.state.mode, Mode::Maintenance(_))
+                let known = self.state.fresh == s || self.booted == Booted::Session(s);
+                known && !matches!(self.state.mode, Mode::Maintenance(_))
             }
-            BootTarget::Layer(id) => self.state.mode == Mode::Maintenance(id),
+            // While it is locked in, only to close it once more.
+            BootTarget::Layer(id) => {
+                let closing = self.state.mode == Mode::Commit(id)
+                    && self.state.used_boots == 1
+                    && (self.state.close_tries > 0 || self.old_sessions);
+                self.state.mode == Mode::Maintenance(id) || closing
+            }
             BootTarget::Original => true,
         };
         assert!(
@@ -951,8 +1352,22 @@ impl Platform for Sim {
             "default {target:?} does not match the saved {:?}",
             self.state
         );
-        if !self.stuck_default {
-            self.default = target;
+        if self.stuck_default {
+            return Ok(());
+        }
+        if self.has_menu {
+            self.once = None;
+            self.operation()?;
+            self.menu = vec![target];
+            if target != BootTarget::Original {
+                self.menu.push(BootTarget::Original);
+            }
+            self.operation()?;
+        }
+        self.default = target;
+        if self.has_menu {
+            self.operation()?;
+            self.once = Some(target);
         }
         Ok(())
     }
@@ -1358,9 +1773,31 @@ pub fn timeline(sim: &mut Sim, command: Option<(Command, bool)>) -> Option<Rest>
     Some(second)
 }
 
+/// Every state in which a power cut during `run` can leave the PC, and the one without a cut.
+pub fn cuts_in(start: &Sim, run: impl FnOnce(&mut Sim)) -> Vec<Sim> {
+    let mut sim = start.clone();
+    sim.cuts = Some(vec![]);
+    run(&mut sim);
+    let mut cuts = sim.cuts.take().unwrap();
+    cuts.push(sim);
+    cuts
+}
+
+/// Different cuts often leave the same PC.
+pub fn distinct(mut sims: Vec<Sim>) -> Vec<Sim> {
+    let mut seen = BTreeSet::new();
+    sims.retain(|sim| seen.insert(sim.fingerprint()));
+    sims
+}
+
+pub fn cuts(start: &Sim, command: Option<(Command, bool)>) -> Vec<Sim> {
+    cuts_in(start, |sim| drop(timeline(sim, command).unwrap()))
+}
+
 pub fn settle(mut sim: Sim, context: &str) -> Rest {
     sim.fuse = None;
     let rest = timeline(&mut sim, None).unwrap();
+    sim.check_next_start(context);
     assert_eq!(sim.start().as_ref(), Some(&rest), "{context}");
     assert_eq!(sim.start().as_ref(), Some(&rest), "{context}");
     let resting = |p: &Place| {
@@ -1414,48 +1851,137 @@ pub fn settle(mut sim: Sim, context: &str) -> Rest {
     rest
 }
 
+/// First what to do now, then why, without the advice for a new freeze.
+pub fn check_no_way_back(error: &anyhow::Error) {
+    assert_eq!(
+        format!("{error:#}"),
+        "There is no room to go back. Make 40 GB of room. Why the freeze failed: There are errors \
+         in its files."
+    );
+    let parts = error.downcast_ref::<NoWayBack>().unwrap();
+    assert!(parts.why.starts_with("Why the freeze failed: "));
+}
+
+/// Set by [`full_sweep`]. The short sweep is for every day.
+const FULL: &str = "REWIND_FULL_SWEEP";
+
+/// Runs all tests of this file again with the full sweep.
+pub fn full_sweep() {
+    let tests = std::env::current_exe().unwrap();
+    let mut run = std::process::Command::new(tests);
+    assert!(run.env(FULL, "1").status().unwrap().success());
+}
+
 /// Cuts the power before every operation, and again before every operation of the recovery.
 pub fn cut_everywhere(start: Sim, command: Option<Command>, before: Rest, after: Rest) {
-    for (restart, plug_pulled) in [(true, false), (false, false), (true, true), (false, true)] {
-        let mut start = start.clone();
-        start.plug_pulled = plug_pulled;
-        let command = command.map(|c| (c, restart));
-        let mut whole = start.clone();
-        whole.ops = 0;
-        assert_eq!(timeline(&mut whole, command), Some(after.clone()));
-
-        let mut happened = false;
-        for first in 0..=whole.ops {
-            let mut sim = start.clone();
-            sim.fuse = Some(first);
-            let finished = timeline(&mut sim, command).is_some();
-            assert_eq!(finished, first == whole.ops);
-
-            let rest = settle(sim.clone(), &format!("cut {first}"));
-            // Once the command took effect it must not be undone by a later cut.
-            assert!(
-                rest == after || (rest == before && !happened),
-                "cut {first}: {rest:?}"
-            );
-            assert!(
-                first > 0 || rest == before,
-                "took effect before doing anything"
-            );
-            happened |= rest == after && before != after;
-
-            for second in 0.. {
-                let mut sim = sim.clone();
-                sim.fuse = Some(second);
-                let finished = timeline(&mut sim, None).is_some();
-                assert_eq!(
-                    settle(sim, &format!("cuts {first}, {second}")),
-                    rest,
-                    "cuts {first}, {second}"
-                );
-                if finished {
-                    break;
+    let restarts: &[bool] = match command {
+        Some(_) => &[true, false],
+        // Nobody asks for a restart.
+        None => &[false],
+    };
+    // Today without a menu. Then with it: Windows 10 starts the first line, which was measured. The
+    // full sweep also has the default, and both in turn as when a person chooses.
+    let menus: &[Option<u32>] = match std::env::var_os(FULL) {
+        Some(_) => &[
+            None,
+            Some(!0),
+            Some(0),
+            Some(0x5555_5555),
+            Some(0xAAAA_AAAA),
+        ],
+        None => &[None, Some(!0)],
+    };
+    std::thread::scope(|threads| {
+        for &restart in restarts {
+            for plug_pulled in [false, true] {
+                for &menu in menus {
+                    let mut start = match menu {
+                        Some(choices) if !start.stuck_default => start.clone().with_menu(choices),
+                        _ => start.clone(),
+                    };
+                    start.plug_pulled = plug_pulled;
+                    let command = command.map(|c| (c, restart));
+                    let (before, after) = (&before, &after);
+                    threads.spawn(move || Sweep { before, after }.run(&start, command));
                 }
             }
         }
+    });
+}
+
+/// Different cuts often leave the same PC, also in other sweeps, and it always goes on in the same way.
+static SETTLED: LazyLock<Mutex<HashMap<Fingerprint, Rest>>> = LazyLock::new(Mutex::default);
+static SWEPT: LazyLock<Mutex<HashSet<Fingerprint>>> = LazyLock::new(Mutex::default);
+
+pub fn settle_once(sim: &Sim, context: &str) -> Rest {
+    let fingerprint = sim.fingerprint();
+    if let Some(rest) = SETTLED.lock().unwrap().get(&fingerprint) {
+        return rest.clone();
+    }
+    let rest = settle(sim.clone(), context);
+    let mut settled = SETTLED.lock().unwrap();
+    settled.insert(fingerprint, rest.clone());
+    rest
+}
+
+pub struct Sweep<'a> {
+    before: &'a Rest,
+    after: &'a Rest,
+}
+
+impl Sweep<'_> {
+    fn run(&self, start: &Sim, command: Option<(Command, bool)>) {
+        let (before, after) = (self.before, self.after);
+        assert_eq!(timeline(&mut start.clone(), command).as_ref(), Some(after));
+        let mut happened = false;
+        for (first, sim) in cuts(start, command).iter().enumerate() {
+            let context = format!("cut {first}");
+            let rest = settle_once(sim, &context);
+            // Once the command took effect it must not be undone by a later cut.
+            assert!(
+                rest == *after || (rest == *before && !happened),
+                "{context}: {rest:?}"
+            );
+            assert!(
+                first > 0 || rest == *before,
+                "took effect before doing anything"
+            );
+            happened |= rest == *after && before != after;
+            Self::other_starts(sim, &rest, &context);
+
+            let fingerprint = sim.fingerprint();
+            if SWEPT.lock().unwrap().contains(&fingerprint) {
+                continue;
+            }
+            for (second, sim) in cuts(sim, None).iter().enumerate() {
+                let context = format!("cuts {first}, {second}");
+                assert_eq!(settle_once(sim, &context), rest, "{context}");
+                if std::env::var_os(FULL).is_some() {
+                    Self::other_starts(sim, &rest, &context);
+                }
+            }
+            SWEPT.lock().unwrap().insert(fingerprint);
+        }
+    }
+
+    /// The next start fails, or somebody looks into the original Windows first.
+    pub fn other_starts(sim: &Sim, rest: &Rest, context: &str) {
+        if !sim.has_menu {
+            return;
+        }
+        let mut failed = sim.clone();
+        failed.lose_one_time_start();
+        assert_eq!(
+            settle_once(&failed, context),
+            *rest,
+            "{context}, failed start"
+        );
+        let mut original = sim.clone();
+        original.start_from_menu(BootTarget::Original);
+        assert_eq!(
+            settle_once(&original, context),
+            *rest,
+            "{context}, original"
+        );
     }
 }

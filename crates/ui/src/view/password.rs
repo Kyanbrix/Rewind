@@ -3,8 +3,8 @@
 use super::{App, Event, Notice, Page, PasswordPage};
 use crate::{
     look::{
-        Button, INK, Look, MUTED, RED, draw_symbol, heading, link, regular, ring, scrolling,
-        strong, text_block, with_buttons, with_footer_buttons,
+        Button, INK, Look, MUTED, RED, banner, draw_symbol, heading, link, regular, ring,
+        scrolling, strong, text_block, with_buttons, with_footer_buttons,
     },
     model::{self, Action, Failure, NewPasswordProblem, PasswordJob, Refused, State},
     secret::{self, Secret},
@@ -20,8 +20,12 @@ use std::time::{Duration, Instant};
 /// If the button does not work. This still needs a test on a real PC, because setup hides the
 /// menu for choosing Windows.
 const FALLBACK: &str = "If the button does not work: hold the Shift key and choose Restart in the \
-                        Start menu. Then choose “Use another operating system” and the original \
-                        Windows.";
+                        Start menu. Then choose “Use another operating system” and “Original \
+                        Windows (owner only)”.";
+
+const NO_PASSWORD: &str = "No owner password on this PC";
+
+pub const REMOVE_UNFINISHED: &str = "Remove the unfinished setup";
 
 const FIELD: egui::Vec2 = vec2(360.0, 46.0);
 const SHOW: egui::Vec2 = vec2(86.0, 46.0);
@@ -34,6 +38,11 @@ pub enum Field {
     Old,
     New,
     Again,
+    /// The password for the original Windows.
+    Original,
+    OriginalAgain,
+    /// The password that an administrator of Windows has now.
+    Windows,
 }
 
 /// What the line under a field says.
@@ -52,17 +61,29 @@ pub enum Message {
 pub struct PasswordForm {
     pub old: Secret,
     pub new: Secret,
-    again: Secret,
+    pub again: Secret,
+    pub original: Secret,
+    pub original_again: Secret,
+    pub windows: Secret,
     pub show: bool,
     pub message: Message,
     message_was_shown: bool,
     /// The field to put the cursor in, and whether to select what is in it.
-    focus: Option<(Field, bool)>,
+    pub focus: Option<(Field, bool)>,
 }
 
 impl PasswordForm {
-    fn is_empty(&self) -> bool {
-        self.old.is_empty() && self.new.is_empty() && self.again.is_empty()
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.old,
+            &self.new,
+            &self.again,
+            &self.original,
+            &self.original_again,
+            &self.windows,
+        ]
+        .into_iter()
+        .all(Secret::is_empty)
     }
 
     fn text(&mut self, field: Field) -> &mut Secret {
@@ -70,6 +91,9 @@ impl PasswordForm {
             Field::Old => &mut self.old,
             Field::New => &mut self.new,
             Field::Again => &mut self.again,
+            Field::Original => &mut self.original,
+            Field::OriginalAgain => &mut self.original_again,
+            Field::Windows => &mut self.windows,
         }
     }
 
@@ -86,6 +110,7 @@ impl PasswordForm {
 impl App {
     pub(super) fn sign_out(&mut self) {
         self.access = None;
+        self.original_password = None;
         self.notice = None;
         self.was_signed_out = false;
         self.open(Page::Home);
@@ -169,7 +194,15 @@ impl App {
         } else {
             Field::Old
         };
+        self.password_refused(field, failure);
+    }
+
+    pub(super) fn password_refused(&mut self, field: Field, failure: Failure) {
         match model::refused(failure) {
+            Refused::Empty => {
+                self.typed.message = Message::Empty;
+                self.typed.focus = Some((field, false));
+            }
             Refused::Wrong => {
                 self.typed.message = Message::Wrong;
                 self.typed.focus = Some((field, true));
@@ -263,20 +296,77 @@ impl App {
         }
     }
 
+    /// Setup stopped halfway. Only `uninstall` helps now, so nothing else is offered.
+    pub(super) fn unfinished_screen(&mut self, ui: &mut Ui, area: Rect, status: &Status) {
+        let asks = self.asks_password;
+        let wait = self.wait(ui).filter(|_| asks);
+        if self.take_focus() && asks && self.typed.focus.is_none() {
+            self.typed.focus = Some((Field::Old, false));
+        }
+        let detail = match &self.setup_failure {
+            Some(Failure {
+                message, detail, ..
+            }) => {
+                let detail = detail.as_deref().unwrap_or_default();
+                Some(format!("{message}\n{detail}"))
+            }
+            None => status.problem.clone(),
+        };
+        let (mut enter, mut clicked) = (false, false);
+        with_buttons(
+            ui,
+            area,
+            46.0,
+            |ui| {
+                self.notice(ui);
+                banner(ui, RED, |ui| {
+                    let text = "Setup did not finish. This PC still runs the original Windows.";
+                    text_block(ui, strong(text, 17.0));
+                    let text = "First remove what setup left behind. After that, you can start \
+                                setup again.";
+                    text_block(ui, regular(text, 16.0));
+                });
+                if asks {
+                    ui.add_space(4.0);
+                    text_block(ui, strong("Owner password that you chose for setup", 17.0));
+                    enter = self.password_field(ui, Field::Old, "Owner password", wait.is_none());
+                    self.message_line(ui, wait);
+                }
+                self.links_and_detail(ui, detail.as_deref(), |_| {});
+            },
+            |ui| {
+                ui.add_enabled_ui(wait.is_none(), |ui| {
+                    let button = Button::new(REMOVE_UNFINISHED, Look::Main).size(0.0, 46.0);
+                    clicked = button.show(ui).clicked();
+                });
+            },
+        );
+        if (enter || clicked) && wait.is_none() {
+            self.run(Action::Remove);
+        }
+    }
+
     fn no_password_screen(&mut self, ui: &mut Ui, area: Rect, original: bool) {
         scrolling(ui, area, |ui| {
-            heading(ui, "No owner password on this PC");
+            heading(ui, NO_PASSWORD);
             if !original {
                 text_block(
                     ui,
                     regular("Set one from the original Windows on this PC.", 16.0),
                 );
                 ui.add_space(8.0);
-                let button = Button::new(Action::Rescue.label(), Look::Main).size(0.0, 46.0);
+                if self.has_start_menu() {
+                    self.work_is_lost(ui);
+                }
+                let way = self.way_without_password();
+                let button = Button::new(way.label(), Look::Main).size(0.0, 46.0);
                 if button.show(ui).clicked() {
-                    self.open(Page::Confirm(Action::Rescue));
+                    self.open(Page::Confirm(way));
                 }
                 ui.add_space(8.0);
+                if way == Action::Menu {
+                    return Self::start_menu_steps(ui);
+                }
                 return text_block(ui, regular(FALLBACK, 16.0));
             }
             ui.add_space(8.0);
@@ -290,16 +380,63 @@ impl App {
         });
     }
 
+    fn way_without_password(&self) -> Action {
+        if self.has_start_menu() {
+            Action::Menu
+        } else {
+            Action::Rescue
+        }
+    }
+
+    fn work_is_lost(&self, ui: &mut Ui) {
+        let lost = if self.state() == State::Frozen {
+            "The PC restarts. Everything done on it since it started is lost, also open work."
+        } else {
+            "The PC restarts. Work that you did not save is lost."
+        };
+        text_block(ui, strong(lost, 16.0));
+        ui.add_space(4.0);
+    }
+
+    /// The way without the owner password on a PC with a start menu.
+    fn start_menu_steps(ui: &mut Ui) {
+        let steps = [
+            "A menu appears for 10 seconds. Choose “Original Windows (owner only)” there.",
+            "Sign in with the password for the original Windows. It is not the password of Rewind.",
+            "Open Rewind there and choose “Set a new password”.",
+        ];
+        for (index, step) in steps.iter().enumerate() {
+            text_block(ui, regular(&format!("{}.  {step}", index + 1), 16.0));
+            ui.add_space(2.0);
+        }
+        ui.add_space(4.0);
+        let text = "Is that password lost too? Rewind has no way around it, so keep it on paper, away from this PC.";
+        text_block(ui, regular(text, 16.0));
+    }
+
     pub(super) fn forgot_screen(&mut self, ui: &mut Ui, area: Rect, footer: Rect) {
         let first = self.take_focus();
         let (mut back, mut restart) = (false, false);
+        let way = self.way_without_password();
+        let is_set = self.known().is_none_or(|status| status.password_set);
         let content = |ui: &mut Ui| {
             self.notice(ui);
-            heading(ui, "Forgot the owner password?");
-            let text = "Nobody can read the old password. You can set a new one from the original \
-                        Windows on this PC. Games, updates and the state of the PC do not change.";
+            let (title, text) = if is_set {
+                (
+                    "Forgot the owner password?",
+                    "Nobody can read the old password. You can set a new one from the original \
+                     Windows on this PC. Games, updates and the state of the PC do not change.",
+                )
+            } else {
+                (NO_PASSWORD, "Set one from the original Windows on this PC.")
+            };
+            heading(ui, title);
             text_block(ui, regular(text, 16.0));
             ui.add_space(4.0);
+            if way == Action::Menu {
+                self.work_is_lost(ui);
+                return Self::start_menu_steps(ui);
+            }
             let text = "In the original Windows, open Rewind and choose “Set a new password”.";
             text_block(ui, regular(text, 16.0));
             ui.add_space(4.0);
@@ -311,14 +448,14 @@ impl App {
                 button.request_focus();
             }
             back = button.clicked();
-            let button = Button::new(Action::Rescue.label(), Look::Main).size(0.0, 46.0);
+            let button = Button::new(way.label(), Look::Main).size(0.0, 46.0);
             restart = button.show(ui).clicked();
         });
         if back {
             self.close_page();
         } else if restart {
             self.notice = None;
-            self.open(Page::Confirm(Action::Rescue));
+            self.open(Page::Confirm(way));
         }
     }
 
@@ -332,9 +469,18 @@ impl App {
         const WRITE_IT_DOWN: &str = "Rewind asks for this password each time you open it. Write \
                                      it on paper and keep it away from this PC.";
         let (title, done) = match kind {
-            PasswordPage::Create => ("Step 2 of 2: Owner password", "Next"),
+            PasswordPage::Create if self.accounts.is_none() => ("", "Checking…"),
+            PasswordPage::Create => ("", "Next"),
             PasswordPage::Change => ("Change owner password", "Save new password"),
             PasswordPage::Reset => ("Set a new owner password", "Save new password"),
+            PasswordPage::Original => return self.original_password_screen(ui, area, footer),
+            PasswordPage::SignIn => return self.windows_password_screen(ui, area, footer),
+            PasswordPage::Pin => return self.pin_screen(ui, area, footer),
+            PasswordPage::Remove => return self.give_back_screen(ui, area, footer),
+        };
+        let title = match kind {
+            PasswordPage::Create => self.step(Some(kind), "Owner password"),
+            _ => title.to_owned(),
         };
         let change = kind == PasswordPage::Change;
         let wait = self.wait(ui).filter(|_| change);
@@ -349,7 +495,7 @@ impl App {
         };
         let mut enter = false;
         let content = |ui: &mut Ui| {
-            heading(ui, title);
+            heading(ui, &title);
             if !change {
                 text_block(ui, regular(WRITE_IT_DOWN, 16.0));
             }
@@ -398,16 +544,23 @@ impl App {
             return;
         }
         match kind {
-            PasswordPage::Create => {
-                self.open(Page::Confirm(Action::Setup));
-            }
+            // Which page is next is not known before the check of the accounts has ended.
+            PasswordPage::Create if self.accounts.is_none() => {}
+            PasswordPage::Create => self.open(self.setup_page_after(kind)),
             PasswordPage::Change => self.send_password(PasswordJob::Change),
             PasswordPage::Reset => self.send_password(PasswordJob::Reset),
+            _ => {}
         }
     }
 
     /// The first field of a page also has the Show button. Returns whether Enter was pressed.
-    fn password_field(&mut self, ui: &mut Ui, field: Field, name: &str, on: bool) -> bool {
+    pub(super) fn password_field(
+        &mut self,
+        ui: &mut Ui,
+        field: Field,
+        name: &str,
+        on: bool,
+    ) -> bool {
         if ui.input(|i| !i.focused) {
             self.typed.show = false;
         }
@@ -448,15 +601,19 @@ impl App {
                     let range = CCursorRange::two(CCursor::new(from), CCursor::new(end));
                     state.cursor.set_char_range(Some(range));
                     response.request_focus();
+                    // In a small window the text above can push it out of sight.
+                    ui.scroll_to_rect(response.rect.expand(12.0), None);
+                    // The field was drawn before its text was selected.
+                    ui.request_repaint();
                 }
                 state.store(ui.ctx(), id);
             }
-            let first =
-                if self.page == Page::Password(PasswordPage::Change) || self.page == Page::Home {
-                    Field::Old
-                } else {
-                    Field::New
-                };
+            let first = match self.page {
+                Page::Home | Page::Password(PasswordPage::Change) => Field::Old,
+                Page::Password(PasswordPage::Original | PasswordPage::Remove) => Field::Original,
+                Page::Password(PasswordPage::SignIn) => Field::Windows,
+                _ => Field::New,
+            };
             if field == first {
                 let (text, spoken) = if show {
                     ("Hide", "Hide password")
@@ -470,7 +627,7 @@ impl App {
                     self.typed.show = !show;
                 }
             }
-            if field == Field::Again {
+            if matches!(field, Field::Again | Field::OriginalAgain) {
                 ui.add_space(2.0);
                 ui.label(regular("At least 6 characters.", 15.0).color(MUTED));
             }
@@ -482,9 +639,16 @@ impl App {
     fn caps(&self, ui: &Ui) -> bool {
         let in_use =
             |field| Some(Id::unique(("password", field as u8))) == ui.memory(|m| m.focused());
-        [Field::Old, Field::New, Field::Again]
-            .into_iter()
-            .any(in_use)
+        [
+            Field::Old,
+            Field::New,
+            Field::Again,
+            Field::Original,
+            Field::OriginalAgain,
+            Field::Windows,
+        ]
+        .into_iter()
+        .any(in_use)
             && self.backend.caps_lock()
     }
 
@@ -506,6 +670,13 @@ impl App {
             (_, Message::Wrong) if change => ("The old password is wrong.".into(), RED),
             (_, Message::Wrong) => ("Wrong password. Try again.".into(), RED),
             (_, Message::New(problem)) => (problem.text().into(), RED),
+            (_, Message::Empty) if self.page == Page::Password(PasswordPage::SignIn) => {
+                ("Type the Windows password.".into(), RED)
+            }
+            (_, Message::Empty) if self.page == Page::Password(PasswordPage::Remove) => (
+                "Type the password, or choose “I do not know it”.".into(),
+                RED,
+            ),
             (_, Message::Empty) if change => ("Type the old password.".into(), RED),
             (_, Message::Empty) => ("Type the owner password.".into(), INK),
             _ if caps => ("Caps Lock is on.".into(), INK),

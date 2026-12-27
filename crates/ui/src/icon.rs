@@ -10,6 +10,7 @@ pub enum Kind {
     Frozen,
     Thawed,
     Problem,
+    Unknown,
     Busy,
 }
 
@@ -70,7 +71,7 @@ pub fn bitmap(kind: Kind, size: u32) -> Vec<u8> {
 struct Shape {
     kind: Kind,
     n: f32,
-    /// The snowflake as thick lines: start, end, half of the width.
+    /// The snowflake or the question mark as thick lines: start, end, half of the width.
     lines: Vec<(Point, Point, f32)>,
 }
 
@@ -88,6 +89,11 @@ impl Shape {
             for (a, b, w) in flake(width, branches) {
                 let place = |p: Point| (margin + p.0 * size, margin + p.1 * size);
                 lines.push((place(a), place(b), w * size / 2.0));
+            }
+        }
+        if kind == Kind::Unknown {
+            for (a, b, w) in question_mark() {
+                lines.push(((a.0 * n, a.1 * n), (b.0 * n, b.1 * n), w * n / 2.0));
             }
         }
         Self { kind, n, lines }
@@ -143,6 +149,12 @@ impl Shape {
                     (in_triangle(p, outer), WHITE),
                 ])
             }
+            // The other way round than `Busy`, so that the two are not mixed up.
+            Kind::Unknown => first(&[
+                (self.lines.iter().any(|line| near(p, *line)), SLATE),
+                (disc(middle - 1.0), WHITE),
+                (disc(middle), SLATE),
+            ]),
             Kind::Busy => {
                 let dot = |x: f32| (p.0 - x * n).hypot(p.1 - middle) <= 0.06 * n;
                 first(&[
@@ -171,6 +183,23 @@ pub fn flake(width: f32, branches: bool) -> Vec<(Point, Point, f32)> {
             }
         }
     }
+    lines
+}
+
+/// In a unit square: start, end, width.
+fn question_mark() -> Vec<(Point, Point, f32)> {
+    const WIDTH: f32 = 0.13;
+    const STEPS: u8 = 12;
+    let bow = |step: u8| {
+        let angle = (190.0 + 260.0 * f32::from(step) / f32::from(STEPS)).to_radians();
+        (0.5 + 0.16 * angle.cos(), 0.37 + 0.16 * angle.sin())
+    };
+    let mut lines: Vec<_> = (0..STEPS)
+        .map(|step| (bow(step), bow(step + 1), WIDTH))
+        .collect();
+    lines.push((bow(STEPS), (0.5, 0.61), WIDTH));
+    // Not quite a point, because a line needs a length.
+    lines.push(((0.5, 0.79), (0.5, 0.791), WIDTH * 1.15));
     lines
 }
 

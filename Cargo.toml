@@ -24,3 +24,6 @@ codegen-units = 1
 opt-level = "s"
 [profile.release.package.clap_builder]
 opt-level = "s"
+
+[profile.dev.package.rewind-core]
+opt-level = 1

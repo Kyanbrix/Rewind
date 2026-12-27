@@ -3,12 +3,15 @@
 use crate::types::{BootTarget, Booted, Layer, LayerId, Mode, Session, State};
 
 pub const MAX_AUTOMATIC_REBOOTS: u8 = 3;
+/// Each one is two automatic restarts, which do not count for `MAX_AUTOMATIC_REBOOTS`.
+pub const MAX_CLOSE_TRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     MarkUsed,
     Refresh(Session, LayerId),
     CreateTemplate(LayerId),
+    UnlockLayer(LayerId),
     CreateLayer {
         id: LayerId,
         parent: LayerId,
@@ -32,7 +35,9 @@ impl State {
                 parent: None,
             }],
             fresh: Session::A,
+            not_locked: None,
             used_boots: 0,
+            close_tries: 0,
             places: Vec::new(),
             next_place: 0,
         }
@@ -76,6 +81,8 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
                     ..state.clone()
                 }));
             }
+            // A thaw that was cut off can have left another default.
+            actions.push(Action::SetDefault(BootTarget::Layer(n)));
         }
         (Mode::Maintenance(n), Booted::Session(s)) => {
             actions.push(Action::Refresh(s.other(), state.session_layer));
@@ -85,18 +92,31 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
             restart_into(BootTarget::Layer(n), state.clone(), &mut actions)
         }
 
-        (Mode::Commit(_), Booted::Layer(_)) => restart_into(
-            BootTarget::Session(state.fresh),
-            state.clone(),
-            &mut actions,
-        ),
+        (Mode::Commit(_), Booted::Layer(_)) => {
+            let fresh = BootTarget::Session(state.fresh);
+            // First, or power cuts here would start the layer again until Rewind gives up.
+            actions.push(Action::SetDefault(fresh));
+            // After a freeze that was cut off this can be the first try.
+            let tried = State {
+                close_tries: state.close_tries.max(1),
+                ..state.clone()
+            };
+            restart_into(fresh, tried, &mut actions)
+        }
         (Mode::Commit(n), Booted::Session(s)) => {
             let locked = State {
                 mode: Mode::Frozen(n),
                 used_boots: 0,
+                close_tries: 0,
                 ..state.clone()
             };
-            actions.extend([Action::CreateTemplate(n), Action::Save(locked.clone())]);
+            actions.extend([
+                // After a power cut the thawed layer can still be the default, and it must never
+                // start once it is locked.
+                Action::SetDefault(BootTarget::Session(s)),
+                Action::CreateTemplate(n),
+                Action::Save(locked.clone()),
+            ]);
             switch_session(s, n, locked, &mut actions);
         }
 
@@ -123,8 +143,6 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
                 used_boots: 0,
                 ..state.clone()
             };
-            actions.extend([Action::Refresh(other, n), Action::Save(next.clone())]);
-
             // Only here are both sessions known to be built on layer n.
             let keep = state.chain(n);
             let mut old: Vec<_> = state
@@ -134,6 +152,11 @@ pub fn on_boot(state: &State, booted: Booted, session_used: bool) -> Vec<Action>
                 .filter(|id| !keep.contains(id))
                 .collect();
             old.sort_by(|a, b| b.cmp(a));
+            if !old.is_empty() {
+                // After a power cut a layer that is deleted below can still be the default.
+                actions.push(Action::SetDefault(BootTarget::Session(s)));
+            }
+            actions.extend([Action::Refresh(other, n), Action::Save(next.clone())]);
             if !old.is_empty() {
                 // A thaw cut short may have left a file with the next id, on top of an old layer.
                 actions.push(Action::DeleteLayer(state.next_id()));
@@ -177,6 +200,40 @@ fn switch_session(running: Session, n: LayerId, state: State, actions: &mut Vec<
     );
 }
 
+/// Whether layer n may start again only to be closed. Restarts without a try mean that a version
+/// that does not count them also runs here, and with it this could go on for ever.
+pub fn may_close(state: &State) -> bool {
+    let counted = state.used_boots == 0 || state.close_tries > 0;
+    counted && state.close_tries < MAX_CLOSE_TRIES
+}
+
+/// Starts layer n once more before it is locked in, so that Windows closes it and it shrinks. The
+/// layer restarts by itself, because the state still says `Commit`.
+pub fn close_layer(state: &State, booted: Booted, session_used: bool, n: LayerId) -> Vec<Action> {
+    let mut actions = mark(booted, session_used);
+    let next = State {
+        used_boots: 0,
+        close_tries: state.close_tries + 1,
+        ..state.clone()
+    };
+    restart_into(BootTarget::Layer(n), next, &mut actions);
+    actions
+}
+
+/// Back to the thawed layer n that cannot be locked in. Nothing was changed yet but this state.
+pub fn thaw_again(state: &State, n: LayerId, reason: &str) -> Vec<Action> {
+    let mut actions = vec![Action::UnlockLayer(n)];
+    let thawed = State {
+        mode: Mode::Maintenance(n),
+        not_locked: Some(reason.into()),
+        used_boots: 0,
+        close_tries: 0,
+        ..state.clone()
+    };
+    restart_into(BootTarget::Layer(n), thawed, &mut actions);
+    actions
+}
+
 fn restart_into(target: BootTarget, mut state: State, actions: &mut Vec<Action>) {
     let give_up = state.used_boots >= MAX_AUTOMATIC_REBOOTS;
     if !give_up {
@@ -213,7 +270,9 @@ mod tests {
             session_layer,
             layers,
             fresh: A,
+            not_locked: None,
             used_boots: 0,
+            close_tries: 0,
             places: vec![],
             next_place: 0,
         }
@@ -308,6 +367,9 @@ mod tests {
             on_boot(&s, Booted::Session(A), false),
             [
                 MarkUsed,
+                // Before the deletions: after a power cut the default can still be layer 1, and the
+                // next start would look for a disk that is gone.
+                SetDefault(BootTarget::Session(A)),
                 Refresh(B, 0),
                 Save(saved),
                 DeleteLayer(2),
@@ -344,8 +406,12 @@ mod tests {
     #[test]
     fn maintenance() {
         let s = state(Mode::Maintenance(1), 0);
-        let refresh = [Refresh(A, 0), Refresh(B, 0)];
-        assert_eq!(on_boot(&s, Booted::Layer(1), false), refresh);
+        // Last, and at every start: a thaw that was cut off can have left a session as the default.
+        let default = SetDefault(BootTarget::Layer(1));
+        assert_eq!(
+            on_boot(&s, Booted::Layer(1), false),
+            [Refresh(A, 0), Refresh(B, 0), default.clone()]
+        );
 
         let counted = State {
             used_boots: 1,
@@ -353,7 +419,7 @@ mod tests {
         };
         assert_eq!(
             on_boot(&counted, Booted::Layer(1), false),
-            [Refresh(A, 0), Refresh(B, 0), Save(s.clone())]
+            [Refresh(A, 0), Refresh(B, 0), Save(s.clone()), default]
         );
         assert_eq!(
             on_boot(&s, Booted::Session(A), false),
@@ -374,10 +440,24 @@ mod tests {
             used_boots: 1,
             ..s.clone()
         };
+        let counted = State {
+            close_tries: 1,
+            ..counted
+        };
         let default = SetDefault(BootTarget::Session(A));
         assert_eq!(
             on_boot(&s, Booted::Layer(1), false),
-            [Save(counted.clone()), default, Reboot]
+            [default.clone(), Save(counted.clone()), default, Reboot]
+        );
+
+        assert_eq!(
+            close_layer(&s, Booted::Session(A), false, 1),
+            [
+                MarkUsed,
+                Save(counted.clone()),
+                SetDefault(BootTarget::Layer(1)),
+                Reboot
+            ]
         );
 
         let locked = State {
@@ -395,6 +475,9 @@ mod tests {
             on_boot(&counted, Booted::Session(A), false),
             [
                 MarkUsed,
+                // Before the lock: after a power cut the default can still be layer 1, and starting
+                // it once it is locked breaks every disk made from it.
+                SetDefault(BootTarget::Session(A)),
                 CreateTemplate(1),
                 Save(locked),
                 Refresh(B, 1),

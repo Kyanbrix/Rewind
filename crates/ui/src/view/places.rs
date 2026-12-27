@@ -151,7 +151,14 @@ impl App {
                 let must_thaw = place.prepared && status.protection != Protection::Thawed;
                 if let Some(message) = places::cannot_remove(place, &status.drives) {
                     let detail = None;
-                    self.refuse(About::Place(place.id), Failure { message, detail });
+                    self.refuse(
+                        About::Place(place.id),
+                        Failure {
+                            message,
+                            detail,
+                            ..Default::default()
+                        },
+                    );
                 } else if must_thaw {
                     // Moving its files back works only while the PC is THAWED.
                     *next = Some(Page::ThawFirst);
@@ -303,7 +310,14 @@ impl App {
             }
             Err(message) => {
                 let detail = None;
-                self.refuse(About::Path(path), Failure { message, detail });
+                self.refuse(
+                    About::Path(path),
+                    Failure {
+                        message,
+                        detail,
+                        ..Default::default()
+                    },
+                );
             }
         }
     }

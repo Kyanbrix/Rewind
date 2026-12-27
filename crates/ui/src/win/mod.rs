@@ -1,10 +1,12 @@
 //! What only Windows can do: administrator rights, restarting and the tray icon.
 
+pub mod notice;
 pub mod tray;
 
 use crate::{
-    ADD_FOLDER, model,
+    ADD_FOLDER, icon, model,
     runner::{Backend, Rewind},
+    window::Area,
 };
 use std::{
     env,
@@ -21,6 +23,7 @@ use windows::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError,
             HANDLE, WAIT_OBJECT_0,
         },
+        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             SystemInformation::{GetSystemDirectoryW, GetTickCount64},
@@ -36,14 +39,39 @@ use windows::{
                 ShellExecuteExW, ShellExecuteW,
             },
             WindowsAndMessaging::{
-                FindWindowW, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+                CreateIconFromResourceEx, FindWindowW, HICON, LR_DEFAULTCOLOR, SW_HIDE, SW_RESTORE,
+                SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
             },
         },
     },
     core::{HSTRING, PCWSTR, w},
 };
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    platform::windows::MonitorHandleExtWindows,
+    window::Window,
+};
 
 pub const WINDOW_CLASS: &str = "RewindWindow";
+
+/// The part of the screen that the taskbar leaves free.
+pub fn work_area(window: &Window) -> Option<Area> {
+    let screen = HMONITOR(window.current_monitor()?.hmonitor() as _);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has its size in it.
+    if !unsafe { GetMonitorInfoW(screen, &mut info) }.as_bool() {
+        return None;
+    }
+    let area = info.rcWork;
+    let size = PhysicalSize::new(
+        u32::try_from(area.right - area.left).ok()?,
+        u32::try_from(area.bottom - area.top).ok()?,
+    );
+    Some((PhysicalPosition::new(area.left, area.top), size))
+}
 
 /// Tells the new process that it was started with administrator rights, so that it never asks
 /// for them again and again.
@@ -219,6 +247,13 @@ pub fn restart() -> Result<(), String> {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     ))
+}
+
+/// To be destroyed by the caller.
+fn make_icon(kind: icon::Kind, size: i32) -> windows::core::Result<HICON> {
+    let bitmap = icon::bitmap(kind, size as u32);
+    // SAFETY: the bitmap is complete and Windows copies it.
+    unsafe { CreateIconFromResourceEx(&bitmap, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) }
 }
 
 pub fn uptime() -> Duration {

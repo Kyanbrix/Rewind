@@ -1,9 +1,11 @@
 //! Volumes and drive letters.
 
+use super::registry;
 use crate::names::{CONFIG, FOLDER};
-use anyhow::{Context, Result, bail};
+use crate::vhdx::SIGNATURE;
+use anyhow::{Context, Result, bail, ensure};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -16,10 +18,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_GET_PARTITION_INFO_EX, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    DISK_ATTRIBUTE_OFFLINE, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
+    IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
     IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
-    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+    PropertyStandardQuery, SET_DISK_ATTRIBUTES, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
     STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 use windows::core::HSTRING;
@@ -90,14 +93,14 @@ pub fn letter_for(device: &str) -> Result<String> {
     for volume in volumes()? {
         let name = volume.trim_start_matches(r"\\?\").trim_end_matches('\\');
         if device_of(name).as_deref() == Some(device) {
-            let letter = free_letter()?;
-            unsafe {
-                SetVolumeMountPointW(
-                    &HSTRING::from(format!(r"{letter}\")),
-                    &HSTRING::from(volume),
-                )
-            }
-            .with_context(|| format!("Could not give {device} a drive letter"))?;
+            // The page file needs the same letter at every start.
+            let wanted = registry::wanted_letter(&volume).ok().flatten();
+            let letter = match wanted.filter(|letter| !used_letters().contains(letter)) {
+                Some(letter) => letter,
+                None => free_letter()?,
+            };
+            mount(&volume, &letter)?;
+            registry::flush_letters()?;
             return Ok(letter);
         }
     }
@@ -146,7 +149,7 @@ pub fn space(path: &Path) -> Result<(u64, u64)> {
 
 /// Opens a volume `\\?\Volume{...}\` or a disk `\\.\PhysicalDrive1`. Without rights, which every
 /// account may do, it can only be asked what it is.
-fn device(path: &str, rights: bool) -> Result<File> {
+pub fn device(path: &str, rights: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     if rights {
         options.read(true).write(true);
@@ -194,6 +197,31 @@ fn partition(volume: &str) -> Result<PARTITION_INFORMATION_EX> {
         IOCTL_DISK_GET_PARTITION_INFO_EX,
         &[],
     )
+}
+
+/// What Windows writes into its list of drive letters for a volume.
+pub fn unique_id(volume: &str) -> Result<Vec<u8>> {
+    /// From mountmgr.h, for every account.
+    const IOCTL_MOUNTDEV_QUERY_UNIQUE_ID: u32 = 0x004d_0000;
+    #[repr(C)]
+    struct Id {
+        length: u16,
+        bytes: [u8; 510],
+    }
+    impl Default for Id {
+        fn default() -> Self {
+            Id {
+                length: 0,
+                bytes: [0; 510],
+            }
+        }
+    }
+    let show = || format!("Windows does not know {volume}");
+    let id: Id =
+        ask(&device(volume, false)?, IOCTL_MOUNTDEV_QUERY_UNIQUE_ID, &[]).with_context(show)?;
+    let id = id.bytes.get(..id.length.into()).with_context(show)?;
+    ensure!(!id.is_empty(), "{}", show());
+    Ok(id.to_vec())
 }
 
 /// Names a partition in a way that stays the same without its letter and in every version of
@@ -281,7 +309,7 @@ pub fn set_label(volume: &str, label: &str) -> Result<()> {
 }
 
 /// The letters and folders where a volume is shown, such as `D:\`.
-fn shown_at(volume: &str) -> Result<Vec<String>> {
+pub fn shown_at(volume: &str) -> Result<Vec<String>> {
     let mut buffer = vec![0u16; 4096];
     let mut length = 0;
     let name = HSTRING::from(volume);
@@ -303,6 +331,17 @@ pub fn hide(volume: &str) -> Result<()> {
         bail!("Windows still shows the drive at {}", left.join(", "));
     }
     Ok(())
+}
+
+/// Windows forgets a letter that is taken away, and would then start without a page file.
+pub fn hide_until_restart(volume: &str) -> Result<()> {
+    let letter = registry::wanted_letter(volume);
+    hide(volume)?;
+    let kept = letter.and_then(|letter| {
+        let letter = letter.context("It had none")?;
+        registry::remember_letter(volume, &letter)
+    });
+    kept.context("The page file may be missing after the next start")
 }
 
 /// Shows a volume at a letter. Another drive that took the letter gets a free one.
@@ -331,6 +370,72 @@ fn mount(volume: &str, drive: &str) -> Result<()> {
         .with_context(|| format!("Could not give a drive the letter {drive}"))
 }
 
+/// Reads the first sectors, which works while the disk is offline too.
+fn first_sectors(disk: &mut File) -> Result<[u8; 4096]> {
+    let mut start = [0; 4096];
+    disk.seek(SeekFrom::Start(0))?;
+    disk.read_exact(&mut start)?;
+    // The partition type of a GPT disk.
+    if start[510..512] != [0x55, 0xaa] || start[0x1c2] == 0xee {
+        bail!("The disk has no MBR partitions");
+    }
+    Ok(start)
+}
+
+pub fn signature(number: u32) -> Result<u32> {
+    let mut disk = File::open(physical(number)).context("Could not open the disk")?;
+    let start = first_sectors(&mut disk).context("Could not read the disk")?;
+    Ok(u32::from_le_bytes(start[SIGNATURE].try_into()?))
+}
+
+pub fn set_signature(number: u32, signature: u32) -> Result<()> {
+    let show = "Could not change the signature of the disk";
+    let mut disk = device(&physical(number), true)?;
+    let mut start = first_sectors(&mut disk).context(show)?;
+    start[SIGNATURE].copy_from_slice(&signature.to_le_bytes());
+    disk.seek(SeekFrom::Start(0)).context(show)?;
+    disk.write_all(&start).context(show)?;
+    disk.sync_all().context(show)?;
+    drop(disk);
+    if self::signature(number)? != signature {
+        bail!(show);
+    }
+    Ok(())
+}
+
+pub fn set_online(number: u32, online: bool) -> Result<()> {
+    let wanted = SET_DISK_ATTRIBUTES {
+        Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
+        Attributes: if online { 0 } else { DISK_ATTRIBUTE_OFFLINE },
+        AttributesMask: DISK_ATTRIBUTE_OFFLINE,
+        ..Default::default()
+    };
+    let disk = device(&physical(number), true)?;
+    let (handle, mut count) = (HANDLE(disk.as_raw_handle()), 0);
+    let input = Some((&raw const wanted).cast());
+    let size = size_of_val(&wanted) as u32;
+    let mut send = |code, input, size| unsafe {
+        DeviceIoControl(handle, code, input, size, None, 0, Some(&mut count), None)
+    };
+    send(IOCTL_DISK_SET_DISK_ATTRIBUTES, input, size)
+        .and_then(|()| send(IOCTL_DISK_UPDATE_PROPERTIES, None, 0))
+        .with_context(|| {
+            format!(
+                "Could not take the disk {}",
+                if online { "online" } else { "offline" }
+            )
+        })
+}
+
+/// All virtual disks of one setup have the same signature. Windows keeps a second one offline, and
+/// would give it a new signature when it goes online, after which nothing starts from it. So it
+/// gets this one while it is in use.
+pub fn use_signature(number: u32, signature: u32) -> Result<()> {
+    set_online(number, false)?;
+    set_signature(number, signature)?;
+    set_online(number, true)
+}
+
 /// Ends every use of the files on a volume. Windows opens it again when somebody asks for it.
 pub fn dismount(volume: &str) -> Result<()> {
     let device = device(volume, true)?;
@@ -339,4 +444,45 @@ pub fn dismount(volume: &str) -> Result<()> {
     let code = FSCTL_DISMOUNT_VOLUME;
     unsafe { DeviceIoControl(handle, code, None, 0, None, 0, Some(&mut count), None) }
         .context("Could not end the use of the drive")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::vhd::{self, Mounted};
+    use super::*;
+    use std::fs;
+
+    /// Needs administrator rights.
+    #[test]
+    fn a_hidden_drive_gets_its_letter_back() {
+        let folder = std::env::temp_dir().join(format!("rewind-letter-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("disk.vhdx");
+        vhd::create_base(&file, 64).unwrap();
+        let disk = Mounted::open(&file).unwrap();
+        let letter = free_letter().unwrap();
+        mount(&disk.volume, &letter).unwrap();
+
+        // As with the real disk, which Windows gave its letter itself.
+        assert_eq!(
+            registry::wanted_letter(&disk.volume).unwrap(),
+            Some(letter.clone())
+        );
+        hide_until_restart(&disk.volume).unwrap();
+        assert!(shown_at(&disk.volume).unwrap().is_empty());
+        let wanted = || registry::wanted_letter(&disk.volume).unwrap();
+        assert_eq!(wanted(), Some(letter.clone()));
+
+        // As the next command does.
+        let name = disk.volume.trim_start_matches(r"\\?\");
+        let device = device_of(name.trim_end_matches('\\')).unwrap();
+        assert_eq!(letter_for(&device).unwrap(), letter);
+        assert_eq!(shown_at(&disk.volume).unwrap(), [format!(r"{letter}\")]);
+
+        hide(&disk.volume).unwrap();
+        assert_eq!(wanted(), None);
+        registry::forget_volume(&disk.volume);
+        disk.close().unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

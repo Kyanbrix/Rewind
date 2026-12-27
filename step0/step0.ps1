@@ -187,11 +187,37 @@ function New-WindowsCapture([string]$Root, $Config) {
     $wim
 }
 
+function Copy-RootPermissions([string]$From, [string]$To) {
+    # The capture went through a link, so the copy got the permissions of the link, and normal users had no rights on C:\ itself.
+    # Set-Acl would also change every file below. This changes only the folder itself.
+    if (-not ('RewindTest.Security' -as [type])) {
+        Add-Type -Namespace RewindTest -Name Security -MemberDefinition '[DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetFileSecurityW(string path, uint what, byte[] descriptor);'
+    }
+    $descriptor = (Get-Acl -LiteralPath $From).GetSecurityDescriptorBinaryForm()
+    if (-not [RewindTest.Security]::SetFileSecurityW($To, 4, $descriptor)) {
+        throw "Could not set the permissions of $To (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))."
+    }
+}
+
+function Stop-CopiedRestorePoints([string]$Hive) {
+    # System Restore names its drive by volume, so the copy would make its restore points on the real disk, again at every start.
+    $list = 'Microsoft\Windows NT\CurrentVersion\SPP\Clients'; $name = '{09F7EDC5-294E-4180-AF6A-FB0E6A0E9513}'
+    $listed = (Get-Item -LiteralPath "HKLM:\SOFTWARE\$list" -ErrorAction Ignore).Property -contains $name
+    Invoke-Native 'reg.exe' @('load', 'HKLM\RewindSoft', $Hive) | Out-Null
+    try {
+        if ($listed) { Invoke-Native 'reg.exe' @('delete', "HKLM\RewindSoft\$list", '/v', $name, '/f') | Out-Null }
+        Invoke-Native 'reg.exe' @('add', 'HKLM\RewindSoft\Policies\Microsoft\Windows NT\SystemRestore', '/v', 'DisableSR', '/t', 'REG_DWORD', '/d', '1', '/f') | Out-Null
+    }
+    finally { Invoke-Native 'reg.exe' @('unload', 'HKLM\RewindSoft') | Out-Null }
+}
+
 function Repair-CopiedWindows([string]$Letter) {
     # The copy remembers the old disk as C:. Forgetting all letters makes Windows give C: to the disk it starts from.
     Invoke-Native 'reg.exe' @('load', 'HKLM\RewindSys', "${Letter}:\Windows\System32\config\SYSTEM") | Out-Null
     try { Invoke-Native 'reg.exe' @('delete', 'HKLM\RewindSys\MountedDevices', '/va', '/f') | Out-Null }
     finally { Invoke-Native 'reg.exe' @('unload', 'HKLM\RewindSys') | Out-Null }
+    Stop-CopiedRestorePoints "${Letter}:\Windows\System32\config\SOFTWARE"
+    Copy-RootPermissions "$env:SystemDrive\" "${Letter}:\"
     # Folders that stay on the real disk are reached through a junction at the same path.
     $volume = (Get-Volume -DriveLetter $env:SystemDrive.Substring(0, 1)).Path
     foreach ($name in $KeepOutside) {

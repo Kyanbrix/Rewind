@@ -36,6 +36,14 @@ pub struct Status {
     /// Whether an owner password exists. Readable without the password.
     #[serde(default)]
     pub password_set: bool,
+    /// Whether setup gave accounts of the original Windows the password that the owner chose for it.
+    /// `uninstall` needs that password to take it away again.
+    #[serde(default)]
+    pub original_password_set: bool,
+    /// Whether this PC has a start menu with the original Windows in it. That Windows then has a
+    /// password of its own, and `original` always asks for the owner password.
+    #[serde(default)]
+    pub start_menu: bool,
     /// Fixed drives other than the Windows drive.
     #[serde(default)]
     pub drives: Vec<Drive>,
@@ -122,4 +130,15 @@ pub struct OldCopy {
     pub size_gb: Option<u64>,
     /// An older layer still uses it, so it cannot be deleted.
     pub needed: bool,
+}
+
+/// How far the Rewind service is in this start of Windows. Only it knows whether the next session is
+/// clean, because a session that was started keeps its used mark inside itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// `engine::on_boot` has not succeeded yet.
+    Working,
+    /// It has, and the PC is about to restart.
+    Restarting,
+    Done,
 }

@@ -16,7 +16,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Icon, Window, WindowId},
@@ -24,6 +24,9 @@ use winit::{
 
 const SIZE: (f64, f64) = (880.0, 580.0);
 const SMALLEST: (f64, f64) = (780.0, 420.0);
+
+/// The upper left corner and the size.
+pub type Area = (PhysicalPosition<i32>, PhysicalSize<u32>);
 
 /// Something that happens outside the window.
 enum Outside {
@@ -89,6 +92,53 @@ const FRAME: Duration = Duration::from_millis(16);
 /// Moving the mouse only changes the color of a button.
 const MOUSE_FRAME: Duration = Duration::from_millis(33);
 
+/// Where a window goes, in pixels of the screen.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    inner: PhysicalSize<u32>,
+    smallest: PhysicalSize<u32>,
+    corner: PhysicalPosition<i32>,
+}
+
+/// The middle of `area`, which is the screen without the taskbar. `frame` is what Windows adds
+/// around the inside. The window is never larger than the area, or its last row would be hidden.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn place(area: Area, frame: PhysicalSize<u32>, scale: f64) -> Place {
+    let (corner, size) = area;
+    let room = PhysicalSize::new(
+        size.width.saturating_sub(frame.width).max(1),
+        size.height.saturating_sub(frame.height).max(1),
+    );
+    let fit = |(width, height): (f64, f64)| {
+        let wanted: PhysicalSize<u32> = LogicalSize::new(width, height).to_physical(scale);
+        PhysicalSize::new(wanted.width.min(room.width), wanted.height.min(room.height))
+    };
+    let inner = fit(SIZE);
+    let half = |room: u32, used: u32| ((room - used) / 2) as i32;
+    Place {
+        inner,
+        smallest: fit(SMALLEST),
+        corner: PhysicalPosition::new(
+            corner.x + half(room.width, inner.width),
+            corner.y + half(room.height, inner.height),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn move_into(window: &Window, area: Area) {
+    let (outer, inner) = (window.outer_size(), window.inner_size());
+    let frame = PhysicalSize::new(
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    );
+    let place = place(area, frame, window.scale_factor());
+    window.set_min_inner_size(Some(place.smallest));
+    let _ = window.request_inner_size(place.inner);
+    window.set_outer_position(place.corner);
+}
+
 impl Shown {
     fn open(event_loop: &ActiveEventLoop, title: &str) -> Result<Self, Box<dyn Error>> {
         // At 150 % on a small screen the usual size does not fit.
@@ -116,6 +166,10 @@ impl Shown {
             attributes.with_class_name(crate::win::WINDOW_CLASS)
         };
         let window = Arc::new(event_loop.create_window(attributes)?);
+        #[cfg(windows)]
+        if let Some(area) = crate::win::work_area(&window) {
+            move_into(&window, area);
+        }
         let surface = Surface::new(&Context::new(window.clone())?, window.clone())?;
         let context = egui::Context::default();
         look::style(&context);
@@ -142,7 +196,8 @@ impl Shown {
     /// Runs the app and paints the window if something looks different now.
     fn update(&mut self, app: &mut App) -> Result<(), Box<dyn Error>> {
         self.updated = Instant::now();
-        let input = self.egui.take_egui_input(&self.window);
+        let mut input = self.egui.take_egui_input(&self.window);
+        app.ignore_early_clicks(&mut input);
         let context = self.egui.egui_ctx().clone();
         let mut output = context.run_ui(input, |ui| app.show(ui));
         let delay = output
@@ -355,10 +410,11 @@ fn write_ppm(path: &str, [width, height]: [usize; 2], pixels: &[u32]) -> std::io
 /// All icons at their real sizes, and 4 times as large, on a light and a dark taskbar.
 pub fn save_tray_picture(path: &str) -> std::io::Result<()> {
     const SIZES: [u32; 4] = [16, 20, 24, 32];
-    const KINDS: [Kind; 5] = [
+    const KINDS: [Kind; 6] = [
         Kind::Frozen,
         Kind::Thawed,
         Kind::Problem,
+        Kind::Unknown,
         Kind::Busy,
         Kind::Program,
     ];
@@ -417,5 +473,47 @@ fn key_event(key: char) -> egui::Event {
         pressed: true,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_window_is_inside_the_part_without_the_taskbar() {
+        const FRAME: PhysicalSize<u32> = PhysicalSize::new(16, 39);
+        let at = |x, y, width, height| {
+            (
+                PhysicalPosition::new(x, y),
+                PhysicalSize::new(width, height),
+            )
+        };
+        for (area, scale) in [
+            (at(0, 0, 1280, 760), 1.0),
+            (at(0, 0, 1366, 728), 1.0),
+            (at(0, 0, 1366, 728), 1.5),
+            (at(0, 0, 1366, 708), 1.75),
+            (at(0, 0, 1024, 728), 1.0),
+            (at(0, 0, 800, 560), 1.0),
+            // Taskbar on the left and at the top, and a second screen on the left.
+            (at(62, 0, 1858, 1080), 1.25),
+            (at(0, 40, 1920, 1040), 1.0),
+            (at(-1920, 0, 1920, 1040), 1.0),
+        ] {
+            let place = place(area, FRAME, scale);
+            let (corner, size) = area;
+            let right = place.corner.x + (place.inner.width + FRAME.width) as i32;
+            let bottom = place.corner.y + (place.inner.height + FRAME.height) as i32;
+            assert!(place.corner.x >= corner.x && place.corner.y >= corner.y);
+            assert!(right <= corner.x + size.width as i32, "{area:?} {scale}");
+            assert!(bottom <= corner.y + size.height as i32, "{area:?} {scale}");
+            assert!(place.smallest.width <= place.inner.width);
+            assert!(place.smallest.height <= place.inner.height);
+        }
+        // The usual size where there is room, in the middle.
+        let usual = place(at(0, 0, 1280, 760), FRAME, 1.0);
+        assert_eq!(usual.inner, PhysicalSize::new(880, 580));
+        assert_eq!(usual.corner, PhysicalPosition::new(192, 70));
     }
 }

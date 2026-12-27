@@ -205,13 +205,13 @@ pub fn all_drives(places: &[Place], root: Option<&Path>) -> Vec<DriveFacts> {
 
 /// Folders with virtual disks of an installation of Rewind, on any volume. They can hold the only
 /// copy of files of the owner.
-pub fn leftovers() -> Vec<PathBuf> {
-    let volumes = disk::volumes().unwrap_or_default();
+pub fn leftovers() -> Result<Vec<PathBuf>> {
+    let volumes = disk::volumes()?;
     let folders = volumes.iter().flat_map(|volume| {
         let rewind = Path::new(volume).join("Rewind");
         HOLDS_FILES.map(|name| rewind.join(name))
     });
-    folders.filter(|folder| folder.exists()).collect()
+    Ok(folders.filter(|folder| folder.exists()).collect())
 }
 
 const BITLOCKER: &str = "BitLocker";

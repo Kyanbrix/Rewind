@@ -65,6 +65,7 @@ impl SetupForm {
             freeze_drives: self.frozen_drives.clone(),
             freeze_folders: self.paths(DriveMode::Frozen),
             added: self.added.clone(),
+            check_account: None,
         }
     }
 
@@ -166,7 +167,10 @@ impl SetupForm {
 
 fn size_problem(text: &str, free_gb: u64) -> Option<String> {
     match text.trim().parse::<u64>() {
-        Ok(size) if size > free_gb => Some(format!("Too big. {free_gb} GB is free.")),
+        // 0 means that it could not be read. Then `rewind.exe` decides.
+        Ok(size) if free_gb > 0 && size > free_gb => {
+            Some(format!("Too big. {free_gb} GB is free."))
+        }
         Ok(size) if size > LARGEST_GB => Some(format!("Type {LARGEST_GB} or less.")),
         Ok(size) if size >= SMALLEST_GB => None,
         _ => Some(format!("Type {SMALLEST_GB} or more.")),
@@ -203,7 +207,7 @@ impl App {
 
     pub(super) fn setup_form(&mut self, ui: &mut Ui, status: &Status) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        heading(ui, "Step 1 of 2: What to keep");
+        heading(ui, &self.step(None, "What to keep"));
         let text = "After setup, everything on drive C: is wiped at every restart, also the \
                     desktop and Documents.";
         text_block(ui, regular(text, 16.0));

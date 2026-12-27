@@ -507,7 +507,7 @@ pub fn draw_symbol(ui: &Ui, state: State, area: Rect, ink: Color32, back: Color3
             outline.extend(arc(centre, icon::DROP_RADIUS, up + half, round));
             painter.add(Shape::convex_polygon(outline, ink, Stroke::NONE));
         }
-        State::NotSetUp => {
+        State::NotSetUp | State::Unfinished => {
             painter.circle_stroke(at(0.5, 0.5), 0.39 * size, Stroke::new(0.11 * size, ink));
             line(vec![at(0.27, 0.5), at(0.73, 0.5)], 0.11, ink);
         }

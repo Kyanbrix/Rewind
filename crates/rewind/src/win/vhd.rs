@@ -1,12 +1,14 @@
 //! Virtual disk files.
 
-use super::{disk, files, native};
+use super::{disk, files, log, native, step};
 use crate::vhdx;
 use anyhow::{Context, Result, bail};
-use std::fs::{self, File};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::Vhd::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -21,22 +23,32 @@ pub fn create_child(path: &Path, parent: &Path) -> Result<()> {
     let new = files::temporary(path);
     files::delete(&new)?;
     let parent_name = HSTRING::from(parent);
+    create_file(
+        &new,
+        CREATE_VIRTUAL_DISK_PARAMETERS_0_1 {
+            SectorSizeInBytes: 512,
+            ParentPath: PCWSTR(parent_name.as_ptr()),
+            ParentVirtualStorageType: VHDX,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("Could not create a child disk of {}", parent.display()))?;
+    check_parent(&new, parent)?;
+    files::put(&new, path)
+}
+
+/// Windows writes the type it finds into the first argument, although it is declared constant. With a
+/// real constant, which is in read-only memory, that is a crash. Seen on Windows 10 19045.
+fn create_file(path: &Path, disk: CREATE_VIRTUAL_DISK_PARAMETERS_0_1) -> Result<()> {
     let parameters = CREATE_VIRTUAL_DISK_PARAMETERS {
         Version: CREATE_VIRTUAL_DISK_VERSION_2,
-        Anonymous: CREATE_VIRTUAL_DISK_PARAMETERS_0 {
-            Version2: CREATE_VIRTUAL_DISK_PARAMETERS_0_1 {
-                SectorSizeInBytes: 512,
-                ParentPath: PCWSTR(parent_name.as_ptr()),
-                ParentVirtualStorageType: VHDX,
-                ..Default::default()
-            },
-        },
+        Anonymous: CREATE_VIRTUAL_DISK_PARAMETERS_0 { Version2: disk },
     };
-    let mut handle = HANDLE::default();
-    let result = unsafe {
+    let (mut kind, mut handle) = (VHDX, HANDLE::default());
+    unsafe {
         CreateVirtualDisk(
-            &VHDX,
-            &HSTRING::from(new.as_path()),
+            &raw mut kind,
+            &HSTRING::from(path),
             VIRTUAL_DISK_ACCESS_NONE,
             None,
             CREATE_VIRTUAL_DISK_FLAG_NONE,
@@ -45,13 +57,33 @@ pub fn create_child(path: &Path, parent: &Path) -> Result<()> {
             None,
             &mut handle,
         )
+        .ok()?;
+        CloseHandle(handle)?;
+    }
+    Ok(())
+}
+
+/// Does with small disks what setup does after the long copy, so that a PC where it fails finds out
+/// first.
+pub fn try_out(folder: &Path) -> Result<()> {
+    let file = |name: &str| folder.join(format!("test-{name}.vhdx"));
+    let (layer, template, session) = (file("layer"), file("template"), file("session"));
+    let small = CREATE_VIRTUAL_DISK_PARAMETERS_0_1 {
+        MaximumSize: 64 << 20,
+        SectorSizeInBytes: 512,
+        ..Default::default()
     };
-    result
-        .ok()
-        .with_context(|| format!("Could not create a child disk of {}", parent.display()))?;
+    create_file(&layer, small).context("Could not create a virtual disk")?;
+    create_child(&template, &layer)?;
+    // The second time over an older file.
+    for _ in 0..2 {
+        copy_child(&template, &session, &layer)?;
+    }
+    let handle = open(&session, VIRTUAL_DISK_ACCESS_NONE)?;
     unsafe { CloseHandle(handle) }?;
-    check_parent(&new, parent)?;
-    files::put(&new, path)
+    [layer, template, session]
+        .iter()
+        .try_for_each(|file| files::delete(file))
 }
 
 /// Copies an empty child of `parent`.
@@ -101,6 +133,8 @@ pub fn create_base(path: &Path, size_mb: u64) -> Result<()> {
 /// An open virtual disk and its volume, without a letter. Closed when dropped.
 pub struct Mounted {
     handle: HANDLE,
+    /// For the log. `None` if it stays open.
+    file: Option<PathBuf>,
     /// `\\?\Volume{...}\`
     pub volume: String,
 }
@@ -112,25 +146,33 @@ impl Mounted {
 
     /// Stays open until Windows stops, also without this program. Returns the volume.
     pub fn open_for_good(file: &Path) -> Result<String> {
-        let result = Self::attach(file, ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME);
-        if result.is_err() {
-            close_file(file);
+        match Self::attach(file, ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME) {
+            Ok(mut disk) => {
+                disk.file = None;
+                Ok(disk.volume.clone())
+            }
+            Err(e) => {
+                close_file(file);
+                Err(e)
+            }
         }
-        Ok(result?.volume.clone())
     }
 
     fn attach(file: &Path, flags: ATTACH_VIRTUAL_DISK_FLAG) -> Result<Mounted> {
         let mut disk = Mounted {
             handle: open(file, VIRTUAL_DISK_ACCESS_ATTACH_RW)?,
+            file: Some(file.into()),
             volume: String::new(),
         };
         disk.volume = disk
-            .find_volume(flags | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER)
+            .connect(flags | ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER)
+            .and_then(find_volume)
             .with_context(|| format!("Could not open {}", file.display()))?;
         Ok(disk)
     }
 
-    fn find_volume(&self, flags: ATTACH_VIRTUAL_DISK_FLAG) -> Result<String> {
+    /// Returns the number of the disk.
+    fn connect(&self, flags: ATTACH_VIRTUAL_DISK_FLAG) -> Result<u32> {
         unsafe { AttachVirtualDisk(self.handle, None, flags, 0, None, None) }.ok()?;
         let mut buffer = [0u16; 260];
         let mut size = size_of_val(&buffer) as u32;
@@ -139,18 +181,9 @@ impl Mounted {
         // \\.\PhysicalDrive3
         let path = unsafe { path.to_string() }?;
         let number = path.trim_start_matches(|c: char| !c.is_ascii_digit());
-        let number = number
+        number
             .parse()
-            .with_context(|| format!("Unexpected name of a disk: {path}"))?;
-        for _ in 0..300 {
-            if let Some(volume) = disk::volume_on_disk(number) {
-                // Windows can remember a letter for it.
-                disk::hide(&volume)?;
-                return Ok(volume);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        bail!("Windows did not find the files in it")
+            .with_context(|| format!("Unexpected name of a disk: {path}"))
     }
 
     pub fn root(&self) -> &Path {
@@ -163,18 +196,97 @@ impl Mounted {
     }
 }
 
+fn find_volume(number: u32) -> Result<String> {
+    for _ in 0..300 {
+        if let Some(volume) = disk::volume_on_disk(number) {
+            // Windows can remember a letter for it.
+            disk::hide(&volume)?;
+            return Ok(volume);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("Windows did not find the files in it")
+}
+
+/// Works in a disk that is a twin of the one Windows runs from. `file` must be of no value: after a
+/// failure or a power cut it can have a signature that no Windows starts from.
+///
+/// Only for a program of its own, see `small`: Windows can need minutes to close a disk.
+pub fn change_twin(file: &Path, action: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    step("Small sessions: opening the disk");
+    let disk = Mounted {
+        handle: open(file, VIRTUAL_DISK_ACCESS_ATTACH_RW)?,
+        file: Some(file.into()),
+        volume: String::new(),
+    };
+    let number = disk.connect(ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER)?;
+    let own = disk::signature(number)?;
+    step("Small sessions: changing the signature");
+    disk::use_signature(number, !own)?;
+    let volume = find_volume(number)?;
+    action(Path::new(&volume))?;
+    step("Small sessions: flushing the disk");
+    files::flush_device(volume.trim_end_matches('\\'))?;
+    step("Small sessions: ending the use of its files");
+    disk::dismount(&volume)?;
+    step("Small sessions: closing the disk");
+    drop(disk);
+    wait_until_closed(file)?;
+    step("Small sessions: putting the signature back");
+    let show = || format!("Could not put the signature back in {}", file.display());
+    let mut options = OpenOptions::new();
+    let mut closed = options
+        .read(true)
+        .write(true)
+        .open(file)
+        .with_context(show)?;
+    vhdx::replace_signature(&mut closed, !own, own).with_context(show)?;
+    closed.sync_all().with_context(show)
+}
+
+/// Windows can need a moment before others may use the file again.
+pub fn wait_until_closed(file: &Path) -> Result<()> {
+    let mut alone = OpenOptions::new();
+    alone.read(true).write(true).share_mode(0);
+    for _ in 0..100 {
+        if alone.open(file).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    alone
+        .open(file)
+        .map(drop)
+        .with_context(|| format!("{} is still open", file.display()))
+}
+
 impl Drop for Mounted {
     fn drop(&mut self) {
         // This also closes the disk, unless it was opened for good.
-        let _ = unsafe { CloseHandle(self.handle) };
+        let close = || unsafe { CloseHandle(self.handle) };
+        let _ = match &self.file {
+            Some(file) => timed(file, close),
+            None => close(),
+        };
     }
 }
 
+/// Windows 10 19045 can need 3 minutes to close a disk that it opened a moment ago. The log shows
+/// where that happens.
+fn timed<T>(file: &Path, close: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = close();
+    let (name, time) = (file.display(), start.elapsed().as_secs_f32());
+    log::note(&format!("Closing {name} took {time:.1} s"));
+    result
+}
+
 fn open(file: &Path, access: VIRTUAL_DISK_ACCESS_MASK) -> Result<HANDLE> {
-    let mut handle = HANDLE::default();
+    // Not a constant, for the same reason as in `create_file`.
+    let (mut kind, mut handle) = (VHDX, HANDLE::default());
     let access = access | VIRTUAL_DISK_ACCESS_GET_INFO | VIRTUAL_DISK_ACCESS_DETACH;
     let (name, flags) = (HSTRING::from(file), OPEN_VIRTUAL_DISK_FLAG_NONE);
-    unsafe { OpenVirtualDisk(&VHDX, &name, access, flags, None, &mut handle) }
+    unsafe { OpenVirtualDisk(&raw mut kind, &name, access, flags, None, &mut handle) }
         .ok()
         .with_context(|| format!("Could not open {}", file.display()))?;
     Ok(handle)
@@ -183,15 +295,18 @@ fn open(file: &Path, access: VIRTUAL_DISK_ACCESS_MASK) -> Result<HANDLE> {
 /// Closes a disk that was left open. Does nothing if it is closed or missing.
 pub fn close_file(file: &Path) {
     if let Ok(handle) = open(file, VIRTUAL_DISK_ACCESS_NONE) {
-        unsafe {
+        timed(file, || unsafe {
             let _ = DetachVirtualDisk(handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
             let _ = CloseHandle(handle);
-        }
+        });
     }
 }
 
 /// Runs diskpart. Its script goes into the Rewind folder, where only administrators can change it.
 fn diskpart(folder: &Path, lines: &[String]) -> Result<()> {
+    // Two at the same time can fail, and tests run at the same time.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let script = folder.join("diskpart.txt");
     fs::write(&script, lines.join("\r\n")).context("Could not write the diskpart script")?;
     let result = native("diskpart.exe", &["/s", &script.to_string_lossy()]);
@@ -207,13 +322,12 @@ pub struct Attached<'a> {
 }
 
 impl<'a> Attached<'a> {
-    pub fn create(file: &'a Path, folder: &'a Path, size_gb: u32, letter: &str) -> Result<Self> {
+    pub fn create(file: &'a Path, folder: &'a Path, size_mb: u64, letter: &str) -> Result<Self> {
         let disk = Attached {
             file,
             folder,
             open: true,
         };
-        let size_mb = u64::from(size_gb) * 1024;
         diskpart(
             folder,
             &[
@@ -245,11 +359,26 @@ impl Drop for Attached<'_> {
 }
 
 pub fn detach(file: &Path, folder: &Path) -> Result<()> {
-    diskpart(
-        folder,
-        &[
-            format!("select vdisk file=\"{}\"", file.display()),
-            "detach vdisk".into(),
-        ],
-    )
+    let script = [
+        format!("select vdisk file=\"{}\"", file.display()),
+        "detach vdisk".into(),
+    ];
+    timed(file, || diskpart(folder, &script))
+}
+
+#[cfg(test)]
+mod closing;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_gets_sessions() {
+        let folder = std::env::temp_dir().join(format!("rewind-disks-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        try_out(&folder).unwrap();
+        // Fails if anything is left.
+        fs::remove_dir(&folder).unwrap();
+    }
 }

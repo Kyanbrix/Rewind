@@ -1,10 +1,12 @@
 //! The window's content. `docs/ux.md` says how each screen looks and what it says.
 
+mod original;
 mod password;
 mod places;
 mod setup;
 
 use crate::{
+    accounts::{self, Accounts},
     look::{
         self, Button, Chip, INK, Look, MARGIN, MUTED, PALE, RED, banner, draw_symbol, heading,
         inside, link, on_baseline, regular, scrolling, strong, text_block, with_footer_buttons,
@@ -20,7 +22,10 @@ use egui::{
 };
 use password::PasswordForm;
 use places::About;
-use rewind_core::status::{DriveMode, Outcome, Protection, Status};
+use rewind_core::{
+    status::{DriveMode, Outcome, Protection, Status},
+    types::Booted,
+};
 use setup::SetupForm;
 use std::{
     sync::{Arc, mpsc},
@@ -33,6 +38,8 @@ const FOOTER_WITH_BUTTONS: f32 = 64.0;
 const TALL_WINDOW: f32 = 520.0;
 
 const SLOW_CHECK: Duration = Duration::from_secs(20);
+/// A second click that was meant for the page before.
+const TOO_EARLY: Duration = Duration::from_millis(500);
 const SLOW_RESTART: Duration = Duration::from_secs(120);
 
 /// The owner is signed out after this long without use.
@@ -57,6 +64,8 @@ pub enum Start {
     RunAdd(&'static str),
     /// Setup with one folder of each kind.
     SetupFolders(Page),
+    /// Removing an unfinished setup needs the password.
+    AsksPassword,
     /// Try to sign in with this password.
     SignIn(&'static str),
 }
@@ -68,6 +77,14 @@ pub enum PasswordPage {
     Create,
     Change,
     Reset,
+    /// Before setup: a new password for the original Windows.
+    Original,
+    /// Before setup: the password that an administrator has now.
+    SignIn,
+    /// Help for owners who only know their PIN.
+    Pin,
+    /// Before Rewind is removed: the password for the original Windows.
+    Remove,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +106,7 @@ pub enum Page {
 enum Event {
     /// With the number of the check, because an answer can come too late to be true.
     Status(u32, StatusResult),
+    Accounts(Result<Option<Accounts>, Failure>),
     Progress(String),
     Finished(Action, Result<Outcome, Failure>),
     /// The user said no to the question of Windows.
@@ -98,6 +116,16 @@ enum Event {
     Folder(Option<String>),
     /// The secret is the right password if the result is good.
     Password(PasswordJob, Secret, Result<Outcome, Failure>),
+}
+
+/// Everything that decides which buttons are where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Scene {
+    page: Page,
+    protection: Option<Protection>,
+    signed_in: bool,
+    running: bool,
+    restarting: bool,
 }
 
 /// How much room the state gets.
@@ -153,7 +181,22 @@ pub struct App {
     checking_password: bool,
     wait_until: Option<Instant>,
     last_use: Instant,
+    /// What the last frame showed, and since when.
+    seen: (Option<Scene>, Instant),
     was_signed_out: bool,
+    /// `uninstall` did not remove the unfinished setup without the owner password.
+    asks_password: bool,
+    /// What setup has to ask about the accounts of Windows. `None` before the answer.
+    accounts: Option<Result<Option<Accounts>, Failure>>,
+    checking_accounts: bool,
+    /// Which one of `ask_current` the owner has chosen.
+    administrator: usize,
+    /// Why `rewind.exe` did not take one of the passwords for the original Windows.
+    refused_password: Option<String>,
+    /// Kept after a setup that stopped halfway, to take it away from the accounts again.
+    original_password: Option<Secret>,
+    /// Why the last setup in this window did not work.
+    setup_failure: Option<Failure>,
     /// Why the last change of a drive or folder did not work.
     refused: Option<(About, Failure)>,
     /// A new refusal can be below the visible part of the list.
@@ -189,6 +232,13 @@ impl App {
             checking_since: None,
             checked: Instant::now(),
             folder_to_add: None,
+            asks_password: matches!(start, Start::AsksPassword),
+            setup_failure: None,
+            accounts: None,
+            checking_accounts: false,
+            administrator: 0,
+            refused_password: None,
+            original_password: None,
             refused: None,
             scroll_to_refusal: 0,
             picking: false,
@@ -207,6 +257,7 @@ impl App {
                 Start::Home
                 | Start::Places
                 | Start::SignedOut
+                | Start::AsksPassword
                 | Start::Run(_)
                 | Start::RunAdd(_)
                 | Start::SignIn(_) => Page::Home,
@@ -224,11 +275,17 @@ impl App {
             checking_password: false,
             wait_until: None,
             last_use: Instant::now(),
+            seen: (None, Instant::now()),
             was_signed_out: matches!(start, Start::SignedOut),
         };
         app.check();
         match start {
-            Start::Run(action) => app.run(action),
+            Start::Run(action) => {
+                if action == Action::Setup {
+                    app.typed.new = "123456".into();
+                }
+                app.run(action);
+            }
             Start::Administrator => app.setup.added = r"D:\School computers".into(),
             Start::AddFolder(path, _) => app.setup.added = path.into(),
             Start::RunAdd(path) => {
@@ -280,18 +337,34 @@ impl App {
 
     fn run(&mut self, action: Action) {
         let password = match (action, &self.access) {
-            (Action::Setup, _) => self.typed.new.copy(),
-            (Action::Rescue | Action::Restart, _) => Secret::default(),
+            (Action::Setup, _) => Secret::default(),
+            (Action::Rescue, _) if self.has_start_menu() => return self.open(Page::Forgot),
+            (Action::Rescue | Action::Menu | Action::Restart, _) => Secret::default(),
             (_, Some(password)) => password.copy(),
+            // Empty at first. `rewind.exe` knows whether it is needed, and says so.
+            (Action::Remove, None) if self.is_unfinished() => self.typed.old.copy(),
             (_, None) => return self.open(Page::Home),
         };
-        let args = action.args(&self.setup.choices());
+        let passwords = match action {
+            Action::Setup => self.setup_passwords(),
+            Action::Remove => self.uninstall_passwords(password),
+            Action::Menu => vec![],
+            _ => vec![password],
+        };
+        let mut choices = self.setup.choices();
+        choices.check_account = self.chosen_administrator().map(|a| a.name.clone());
+        let args = action.args(&choices);
+        let in_original = self.known().is_some_and(model::is_original);
         self.running = Some(Running {
             action,
             since: Instant::now(),
             line: None,
         });
+        if action == Action::Setup {
+            self.setup_failure = None;
+        }
         self.notice = None;
+        self.typed.message = password::Message::None;
         self.show_detail = false;
         self.page = Page::Home;
         self.work(move |backend, send| {
@@ -303,10 +376,10 @@ impl App {
                         Err(failure) => Err(failure),
                     }
                 }
-                Some(args) => backend.run(&args, &[password], &mut |line| {
+                Some(args) => backend.run(&args, &passwords, &mut |line| {
                     send(Event::Progress(line));
                 }),
-                None => backend.restart().map(|()| RESTARTS),
+                None => backend.restart(in_original).map(|()| RESTARTS),
             };
             send(Event::Finished(action, result));
         });
@@ -319,6 +392,7 @@ impl App {
                     self.set_status(status);
                 }
                 Event::Status(..) => {}
+                Event::Accounts(answer) => self.accounts_answer(answer),
                 Event::Progress(line) => {
                     if let Some(running) = &mut self.running {
                         running.line = Some(line);
@@ -356,6 +430,29 @@ impl App {
             self.access = None;
         }
         self.status = Some(status);
+        self.asks_password &= self.is_unfinished();
+        if self.known().is_some_and(model::is_damaged) {
+            // The page says the same, with what to do.
+            (self.notice).take_if(|notice| matches!(notice, Notice::Failed(Action::Freeze, ..)));
+        }
+        if self.is_unfinished() {
+            // The page itself says it, with what to do.
+            self.notice
+                .take_if(|notice| matches!(notice, Notice::Failed(Action::Setup, ..)));
+            if self.access.is_none() && !self.typed.new.is_empty() {
+                // This window ran the setup, so the owner need not type the password again.
+                self.access = Some(self.typed.new.copy());
+                self.original_password =
+                    (!self.typed.original.is_empty()).then(|| self.typed.original.copy());
+                self.typed = PasswordForm::default();
+            }
+        } else {
+            self.original_password = None;
+        }
+        let is_setup = matches!(&self.status, Some(Ok(s)) if !model::needs_password(s));
+        if is_setup && self.accounts.is_none() {
+            self.check_accounts();
+        }
         if !self.allowed(self.page) {
             self.open(Page::Home);
         } else if !was_known {
@@ -374,6 +471,45 @@ impl App {
             return self.place_changed(job, result);
         }
         let before = self.state();
+        if let Err(failure) = &result {
+            let page = match action {
+                Action::Setup => accounts::refused_by_setup(&failure.message),
+                Action::Remove if accounts::refused_by_uninstall(&failure.message) => {
+                    Some((PasswordPage::Remove, true))
+                }
+                _ => None,
+            };
+            if let Some((page, is_wrong)) = page {
+                return self.ask_again(page, is_wrong, failure.message.clone());
+            }
+        }
+        if action == Action::Remove && result.is_ok() {
+            // Setup may have to ask something else now.
+            self.accounts = None;
+            self.typed = PasswordForm::default();
+        }
+        if action == Action::Remove && self.is_unfinished() {
+            match result {
+                Ok(done) => {
+                    self.setup_failure = None;
+                    self.unfinished_is_removed(&done.message);
+                    return self.check_anew();
+                }
+                Err(failure) if model::is_about_password(&failure) => {
+                    self.access = None;
+                    self.asks_password = true;
+                    return self.password_refused(password::Field::Old, failure);
+                }
+                Err(_) => {}
+            }
+        }
+        if let (Action::Setup, Err(failure)) = (action, &result) {
+            self.setup_failure = Some(failure.clone());
+            if accounts::who_keeps_it(&failure.message).is_some() {
+                // Setup has to ask for that password now.
+                self.accounts = None;
+            }
+        }
         if action == Action::Setup && result.is_ok() {
             self.access = Some(self.typed.new.copy());
             self.typed = PasswordForm::default();
@@ -389,16 +525,29 @@ impl App {
             }
             Err(mut failure) => {
                 if action == Action::Setup {
-                    let (words, size) = model::setup_refusal(&failure.message);
+                    let (mut words, size) = model::setup_refusal(&failure.message);
+                    if words == model::STOPPED {
+                        // Shown only if nothing is left behind.
+                        words = "Rewind stopped unexpectedly. This PC still runs the original \
+                                 Windows. You can start setup again."
+                            .into();
+                    }
                     failure.message = words;
                     if let Some(size) = size {
                         self.setup.choose_size(size);
                     }
                 }
+                if action == Action::Menu {
+                    let words = model::menu_refusal(&failure.message).into_owned();
+                    let told = std::mem::replace(&mut failure.message, words);
+                    if told != failure.message {
+                        failure.detail.get_or_insert(told);
+                    }
+                }
                 self.notice = Some(Notice::Failed(action, before, failure));
             }
         }
-        if action == Action::Rescue {
+        if matches!(action, Action::Rescue | Action::Menu) {
             self.open(Page::Forgot);
         }
         self.check_anew();
@@ -428,9 +577,22 @@ impl App {
     }
 
     fn open(&mut self, page: Page) {
-        if !matches!(page, Page::Confirm(_)) && page != Page::Password(PasswordPage::Create) {
+        let keeps_passwords = matches!(
+            page,
+            Page::Confirm(_)
+                | Page::Password(
+                    PasswordPage::Create
+                        | PasswordPage::Original
+                        | PasswordPage::SignIn
+                        | PasswordPage::Pin
+                        | PasswordPage::Remove
+                )
+        );
+        if !keeps_passwords {
             self.typed = PasswordForm::default();
         }
+        self.typed.message = password::Message::None;
+        self.refused_password = None;
         self.typed.show = false;
         self.show_detail = false;
         self.page = page;
@@ -445,8 +607,18 @@ impl App {
             self.refused = None;
         }
         self.open(match self.page {
-            Page::Confirm(Action::Setup) => Page::Password(PasswordPage::Create),
-            Page::Confirm(Action::Rescue) => Page::Forgot,
+            Page::Confirm(Action::Setup) => self.last_setup_page(),
+            Page::Password(PasswordPage::Pin) => Page::Password(PasswordPage::SignIn),
+            Page::Password(page @ (PasswordPage::Original | PasswordPage::SignIn)) => {
+                self.setup_page_before(page)
+            }
+            Page::Confirm(Action::Remove)
+                if self.known().is_some_and(|s| s.original_password_set) =>
+            {
+                Page::Password(PasswordPage::Remove)
+            }
+            Page::Password(PasswordPage::Remove) => Page::More,
+            Page::Confirm(Action::Rescue | Action::Menu) => Page::Forgot,
             Page::Confirm(Action::Place(_)) | Page::ThawFirst | Page::Administrator => Page::Places,
             Page::Confirm(action) if !self.on_home(action) => Page::More,
             _ => Page::Home,
@@ -462,14 +634,32 @@ impl App {
         self.status.as_ref()?.as_ref().ok()
     }
 
+    /// The original Windows is in the start menu and has a password of its own.
+    fn has_start_menu(&self) -> bool {
+        self.known().is_some_and(|status| status.start_menu)
+    }
+
     /// The state is visible to everyone, but nothing can be done without the password.
     fn allowed(&self, page: Page) -> bool {
         let is = |protection| self.known().is_some_and(|s| s.protection == protection);
+        if self.is_unfinished() {
+            return page == Page::Home;
+        }
         match page {
             Page::Home => true,
-            Page::Forgot | Page::Confirm(Action::Rescue) => self.access.is_none(),
-            Page::Confirm(Action::Setup) | Page::Password(PasswordPage::Create) => {
-                is(Protection::NotInstalled)
+            Page::Forgot => self.access.is_none(),
+            // `rewind.exe` would refuse, or wait for a password that nobody can type.
+            Page::Confirm(Action::Rescue) => self.access.is_none() && !self.has_start_menu(),
+            Page::Confirm(Action::Menu) => self.access.is_none() && self.has_start_menu(),
+            Page::Confirm(Action::Setup)
+            | Page::Password(
+                PasswordPage::Create
+                | PasswordPage::Original
+                | PasswordPage::SignIn
+                | PasswordPage::Pin,
+            ) => is(Protection::NotInstalled),
+            Page::Password(PasswordPage::Remove) => {
+                self.access.is_some() && self.known().is_some_and(model::is_original)
             }
             // Windows lets everybody restart the PC too.
             Page::Confirm(Action::Restart) if self.state() == State::Unprotected => true,
@@ -493,7 +683,21 @@ impl App {
         if self.restarting.is_some() {
             return State::Restarting;
         }
+        if self.is_unfinished() {
+            return State::Unfinished;
+        }
         State::now(self.status.as_ref(), self.backend.uptime())
+    }
+
+    /// Whether a setup stopped halfway. If it stopped near its end, only the window that ran it
+    /// knows, because everything that `rewind.exe` looks at is already there.
+    fn is_unfinished(&self) -> bool {
+        self.known().is_some_and(|status| {
+            let stopped_here = status.booted == Booted::Original
+                && status.protection != Protection::NotInstalled
+                && (self.setup_failure.as_ref()).is_some_and(model::leaves_unfinished);
+            stopped_here || model::is_unfinished(status)
+        })
     }
 
     /// What the strip shows. `None` while nothing is known.
@@ -506,12 +710,50 @@ impl App {
             (Some(running), ..) => running.action,
             (None, Some((action, _)), _) => action,
             (None, None, Page::Confirm(action)) => action,
+            // The page says it, and the password field needs the room.
+            _ if self.is_unfinished() => return None,
             _ => return Some(model::after_restart(status)),
         };
         Some(action.after(status))
     }
 
+    fn scene(&self) -> Scene {
+        Scene {
+            page: self.page,
+            protection: self.known().map(|status| status.protection),
+            signed_in: self.access.is_some(),
+            running: self.running.is_some(),
+            restarting: self.restarting.is_some(),
+        }
+    }
+
+    /// Takes away presses right after the page has changed. The second half of a double-click on
+    /// "Next" would otherwise land on "Start setup", which is at the same place. To be called with
+    /// the input of every frame, because egui decides what was clicked before `show` runs.
+    pub fn ignore_early_clicks(&mut self, input: &mut egui::RawInput) {
+        let scene = self.scene();
+        if self.seen.0 != Some(scene) {
+            self.seen = (Some(scene), Instant::now());
+        }
+        if self.seen.1.elapsed() < TOO_EARLY {
+            let is_press = |event: &egui::Event| {
+                matches!(event, egui::Event::PointerButton { pressed: true, .. })
+            };
+            input.events.retain(|event| !is_press(event));
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
+        let focused = |ui: &Ui| ui.memory(|memory| memory.focused());
+        let before = focused(ui);
+        self.draw(ui);
+        // A field that gets the cursor has been drawn without it, and egui asks for no other frame.
+        if focused(ui) != before {
+            ui.request_repaint();
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
         self.receive();
         self.sign_out_when_unused(ui);
         let idle = self.running.is_none() && self.restarting.is_none();
@@ -546,7 +788,7 @@ impl App {
         let is_tall = full.height() >= TALL_WINDOW;
         let is_main = self.restarting.is_some()
             || (self.page == Page::Home && self.running.is_none() && !is_setup);
-        let band = match (is_main, is_tall) {
+        let band = match (is_main && !self.is_unfinished(), is_tall) {
             (true, true) => Band::Large,
             (false, false) => Band::Slim,
             // The first step of setup is the longest page.
@@ -658,6 +900,7 @@ impl App {
         let known = status.is_some();
         // In the original Windows there is a button that sets a new one.
         let may_forget = status.is_some_and(|s| s.password_set && !model::is_original(s));
+        let is_unfinished = self.is_unfinished();
         let is_waiting = matches!(self.state(), State::Saving | State::GettingReady);
         let is_setup = status.is_some_and(|s| s.protection == Protection::NotInstalled);
         let signed_in = self.access.is_some();
@@ -669,7 +912,8 @@ impl App {
         let mut left = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
         left.spacing_mut().item_spacing.x = MARGIN;
         // The page itself has this button while nothing is known.
-        if home && known {
+        let blocked = is_setup && self.setup_problem().is_some();
+        if home && known && !blocked {
             let checking = self.checking_since.is_some();
             let text = if checking {
                 "Checking…"
@@ -683,17 +927,19 @@ impl App {
             {
                 self.check();
             }
-            if signed_in && !is_waiting && link(&mut left, "More options") {
+            if signed_in && !is_waiting && !is_unfinished && link(&mut left, "More options") {
                 self.open(Page::More);
             }
         }
         let layout = Layout::right_to_left(Align::Center);
         let mut right = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
-        if signed_in {
+        if is_unfinished {
+            // The page has the only thing to do.
+        } else if signed_in {
             if link(&mut right, "Sign out of Rewind") {
                 self.sign_out();
             }
-        } else if home && is_setup {
+        } else if home && is_setup && !blocked {
             let next = Button::new("Next", Look::Main)
                 .size(140.0, 46.0)
                 .show(&mut right);
@@ -737,11 +983,15 @@ impl App {
                 self.links_and_detail(ui, failure.detail.as_deref(), |_| {});
             }),
             Some(Ok(status)) if status.protection == Protection::NotInstalled => {
+                if let Some(problem) = self.setup_problem() {
+                    return self.setup_problem_screen(ui, area, &problem);
+                }
                 scrolling(ui, area, |ui| {
                     self.notice(ui);
                     self.setup_form(ui, &status);
                 });
             }
+            Some(Ok(status)) if self.is_unfinished() => self.unfinished_screen(ui, area, &status),
             Some(Ok(status))
                 if self.access.is_none()
                     && self.state() == State::Unprotected
@@ -760,10 +1010,27 @@ impl App {
     /// For everybody who uses this PC, so nothing is asked first.
     fn unprotected_screen(&mut self, ui: &mut Ui, status: &Status) {
         self.notice(ui);
-        let text = status.problem.as_deref();
+        let urgent = model::urgent(status);
+        let text = urgent.or(status.problem.as_deref());
         let text = text.unwrap_or_else(|| model::heading(status));
         banner(ui, RED, |ui| text_block(ui, strong(text, 17.0)));
         ui.add_space(8.0);
+        if urgent.is_some() {
+            if !model::is_damaged(status) {
+                self.check_again_row(ui);
+            }
+            for action in model::offered(status) {
+                let main = model::is_damaged(status) && action == Action::Discard;
+                let text = format!(
+                    "{} Windows asks for an administrator, then Rewind asks for the owner password.",
+                    action.description_for(status)
+                );
+                if row_with(ui, action.label(), &text, None, main).clicked() {
+                    self.open_as_administrator(None);
+                }
+            }
+            return self.administrator_failure(ui);
+        }
         if row(ui, Action::Restart, status.protection, true) {
             self.open(Page::Confirm(Action::Restart));
         }
@@ -772,8 +1039,34 @@ impl App {
         if row_with(ui, Action::Repair.label(), text, None, false).clicked() {
             self.open_as_administrator(None);
         }
+        self.administrator_failure(ui);
+    }
+
+    fn administrator_failure(&mut self, ui: &mut Ui) {
         if matches!(self.typed.message, password::Message::Failed(_)) {
             self.message_line(ui, None);
+        }
+    }
+
+    /// The disk is too full. Nothing else helps until the owner has deleted something.
+    fn check_again_row(&mut self, ui: &mut Ui) {
+        let checking = self.checking_since.is_some();
+        let label = if checking {
+            "Checking…"
+        } else {
+            "Check again"
+        };
+        if row_with_id(
+            ui,
+            "check first",
+            label,
+            "After you have made room.",
+            None,
+            true,
+        )
+        .clicked()
+        {
+            self.check();
         }
     }
 
@@ -781,12 +1074,15 @@ impl App {
         if self.state() == State::GettingReady {
             return heading(ui, "Rewind is getting ready. Please wait.");
         }
-        match &status.problem {
+        let urgent = model::urgent(status);
+        match urgent.or(status.problem.as_deref()) {
             Some(problem) => banner(ui, RED, |ui| text_block(ui, strong(problem, 17.0))),
             None => heading(ui, model::heading(status)),
         }
         // Not red, because the PC is still protected.
-        if let Some(warning) = &status.warning {
+        if let Some(warning) = &status.warning
+            && (urgent.is_none() || status.problem.is_some())
+        {
             ui.add_space(6.0);
             banner(ui, INK, |ui| {
                 text_block(ui, strong("Do this soon", 17.0));
@@ -798,18 +1094,22 @@ impl App {
             text_block(
                 ui,
                 regular(
-                    "The PC restarts by itself, maybe more than once. When you see FROZEN, \
-                     customers can use it.",
+                    "Do not switch off this PC. It restarts by itself, maybe more than once. When \
+                     you see FROZEN, customers can use it.",
                     16.0,
                 ),
             );
         }
+        let make_room = model::needs_room(status);
+        if make_room {
+            self.check_again_row(ui);
+        }
         for (index, action) in model::offered(status).into_iter().enumerate() {
-            let used = if model::is_too_full(status) && action == Action::Restart {
-                let text = "Only after you have made room.";
-                row_with(ui, action.label(), text, None, false).clicked()
+            let main = index == 0 && !make_room;
+            let used = if urgent.is_some() {
+                let text = action.description_for(status);
+                row_with(ui, action.label(), text, None, main).clicked()
             } else {
-                let main = index == 0 && !model::is_too_full(status);
                 row(ui, action, status.protection, main)
             };
             if used {
@@ -823,7 +1123,7 @@ impl App {
                 self.open(Page::Places);
             }
         }
-        if self.state() == State::Problem && !model::is_too_full(status) {
+        if self.state() == State::Problem && urgent.is_none() {
             ui.add_space(6.0);
             text_block(
                 ui,
@@ -872,7 +1172,13 @@ impl App {
             }
             for &action in model::more_actions(status) {
                 if row(ui, action, status.protection, false) {
-                    next = Some(Page::Confirm(action));
+                    next = Some(
+                        if action == Action::Remove && status.original_password_set {
+                            Page::Password(PasswordPage::Remove)
+                        } else {
+                            Page::Confirm(action)
+                        },
+                    );
                 }
             }
             ui.add_space(10.0);
@@ -887,10 +1193,11 @@ impl App {
                 n => format!("{n} saved updates"),
             };
             let windows = status.windows.split(" (build").next().unwrap_or_default();
-            let about = format!(
-                "{windows} · Secure Boot {secure_boot} · {} GB free · {updates}",
-                status.free_gb
-            );
+            let free = match status.free_gb {
+                0 => "free space unknown".to_owned(),
+                free => format!("{free} GB free"),
+            };
+            let about = format!("{windows} · Secure Boot {secure_boot} · {free} · {updates}");
             text_block(ui, regular(&about, 16.0));
         };
         with_footer_buttons(ui, area, footer, content, |ui| {
@@ -918,6 +1225,7 @@ impl App {
             return self.close_page();
         };
         let setup = &self.setup;
+        let leaves_password = self.leaves_password(action);
         let content = |ui: &mut Ui| {
             text_block(ui, strong(&ask.title, 25.0));
             ui.add_space(6.0);
@@ -929,6 +1237,19 @@ impl App {
                 ui.add_space(8.0);
             }
             text_block(ui, regular(&ask.then, 17.0));
+            if leaves_password {
+                ui.add_space(6.0);
+                banner(ui, RED, |ui| {
+                    text_block(
+                        ui,
+                        strong(
+                            "You did not type the password for the original Windows",
+                            17.0,
+                        ),
+                    );
+                    text_block(ui, regular(original::WITHOUT_IT, 16.0));
+                });
+            }
             if action == Action::Setup {
                 setup.repeat_choices(ui, &status.drives);
             }
@@ -1016,6 +1337,9 @@ impl App {
                 Action::Thaw => {
                     "When you see THAWED, install and update what you need. Then open Rewind and \
                      choose Freeze PC."
+                }
+                Action::Menu => {
+                    "Choose “Original Windows (owner only)” in the menu. You have 10 seconds."
                 }
                 _ => return,
             };
@@ -1182,6 +1506,18 @@ fn row_with(
     symbol: Option<State>,
     main: bool,
 ) -> egui::Response {
+    row_with_id(ui, label, label, description, symbol, main)
+}
+
+/// `id` stays the same while the label changes, or the keyboard focus would be lost.
+fn row_with_id(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    description: &str,
+    symbol: Option<State>,
+    main: bool,
+) -> egui::Response {
     const BUTTON: f32 = 280.0;
     const GAP: f32 = 20.0;
     let (look, height, font): (_, f32, _) = if main {
@@ -1200,6 +1536,7 @@ fn row_with(
     );
     let response = inside(ui, button, |ui| {
         Button::new(label, look)
+            .id(id)
             .size(BUTTON, height)
             .font(font)
             .symbol(symbol)
